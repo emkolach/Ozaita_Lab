@@ -1,0 +1,269 @@
+
+---
+title: "RNA-Seq Normalization and QC"
+author: "Emily"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# Load Required Libraries and Data
+
+```{r, include=FALSE}
+library(SummarizedExperiment)
+library(edgeR)
+library(tximport)
+library(biomaRt)
+library(geneplotter)
+```
+
+```{r}
+# Load sample metadata
+samples.info <- read.csv("~/Documents/AO_Lab/Laura_Project/DGE_Files/samples_info_aging.csv")
+
+# Extract and recode age group from sample IDs
+samples.info$age_group <- sub("_.*", "", samples.info$sample_id)
+samples.info$age_group <- factor(samples.info$age_group,
+                                 levels = c("3M", "10M", "18M"),
+                                 labels = c("Young", "Middle-Aged", "Old"))
+
+# Define file paths to quantification data
+base_path <- "~/Documents/AO_Lab/Laura_Project/DGE_Files/nopseudogene_salmon"
+files <- file.path(base_path, samples.info$sample_id, "quant.sf")
+stopifnot(all(file.exists(files)))  # Ensure all files exist
+
+# Retrieve transcript-to-gene mapping from Ensembl
+mm39.biomart <- useMart("ensembl", dataset = "mmusculus_gene_ensembl", host = "https://useast.ensembl.org")
+
+mm39.tx2gene <- getBM(
+  attributes = c("ensembl_transcript_id_version", "ensembl_gene_id_version"),
+  mart = mm39.biomart,
+  useCache = FALSE
+)
+
+# Import transcript-level quantifications and summarize to gene-level
+txi.genes <- tximport(files, type = "salmon", tx2gene = mm39.tx2gene)
+colnames(txi.genes$counts) <- samples.info$sample_id
+
+# Create SummarizedExperiment object
+se <- SummarizedExperiment(
+  assays = list(counts = txi.genes$counts),
+  colData = samples.info
+)
+
+# Create DGEList and assign age group info
+dge <- DGEList(counts = assays(se)$counts)
+dge$samples$group <- samples.info$age_group
+```
+
+# Quality Assessment
+
+```{r libsize-barplot, echo=TRUE, fig.height=4, fig.width=7}
+# Order samples by age_group
+ord <- order(samples.info$age_group)
+
+# Define age group levels and colors
+age_levels <- levels(samples.info$age_group)
+colors <- setNames(rainbow(length(age_levels)), age_levels)
+
+# Barplot of library sizes colored by age group
+barplot(dge$samples$lib.size[ord] / 1e6, 
+        las = 1, 
+        ylab = "Millions of reads", 
+        xlab = "Samples", 
+        col = colors[samples.info$age_group[ord]])
+
+# Add legend
+legend("topright", 
+       legend = age_levels, 
+       fill = colors[age_levels], 
+       inset = 0.01)
+```
+
+# Normalization: CPM & logCPM
+
+```{r}
+CPM <- cpm(dge)
+logCPM <- cpm(dge, log = TRUE, prior.count = 0.25)
+assays(se)$logCPM <- logCPM
+```
+
+# Plot Raw vs log2 Normalized Data
+
+```{r cpm-density-by-age, echo=TRUE, fig.height=4, fig.width=8}
+par(mfrow=c(1, 2), mar=c(4, 5, 1, 1))
+
+multidensity(as.list(as.data.frame(CPM)), xlab="CPM", legend = NULL)
+
+multidensity(as.list(as.data.frame(logCPM)), xlab="log2 CPM", legend = NULL)
+```
+
+# Boxplot & Expression Histogram
+
+```{r}
+boxplot(logCPM, col = "gray", main = "Log2 CPM", las = 2)
+hist(rowMeans(logCPM), col = "gray", xlab = expression(log[2] * "CPM"))
+abline(v = 0, col = "red", lwd = 2)
+```
+
+# Filter Lowly Expressed Genes
+
+```{r}
+mask <- rowMeans(logCPM) > 1
+se.filt <- se[mask, ]
+dge.filt <- dge[mask, ]
+```
+
+# Sample Group Size & CPM Cutoff
+
+```{r}
+# Use age_group instead of group
+nsamplescutoff <- min(table(samples.info$age_group))
+
+# Calculate CPM cutoff
+cpmcutoff <- round(10 / min(dge$samples$lib.size / 1e6), 1)
+
+# Filter genes: keep those with CPM above cutoff in enough samples
+mask <- rowSums(cpm(dge) > cpmcutoff) >= nsamplescutoff
+
+# Subset SummarizedExperiment
+se.filt <- se[mask, ]
+
+# Subset DGEList — subset counts and other components manually
+dge.filt <- dge[mask, , keep.lib.sizes=TRUE]
+
+```
+
+# Filter Visualization
+
+```{r}
+par(mar = c(4, 5, 1, 1))
+avgexp <- rowMeans(assays(se)$logCPM)
+filt_avgexp <- rowMeans(assays(se.filt)$logCPM)
+
+h <- hist(avgexp,
+          xlab = expression("Expression level (" * log[2] * " CPM)"),
+          main = "",
+          las = 1,
+          col = "grey")
+
+filtered_counts <- table(cut(filt_avgexp, breaks = h$breaks))
+mapply(function(i, count) {
+  rect(h$breaks[i], 0, h$breaks[i + 1], count,
+       col = adjustcolor("darkred", 0.7),
+       border = NA)
+}, seq_along(h$mids), as.numeric(filtered_counts))
+
+legend("topright",
+       legend = c("All genes", "Filtered genes"),
+       fill = c("grey", "darkred"),
+       border = NA)
+```
+
+# MA Plot (Pre-normalization)
+
+```{r}
+plotSmear(dge, main = "Pre-normalization")
+abline(h = 0, col = "blue", lwd = 2)
+```
+
+# TMM Normalization
+
+```{r}
+dge.filt <- calcNormFactors(dge.filt)
+dge.filt$samples$norm.lib.size <- dge.filt$samples$lib.size * dge.filt$samples$norm.factors
+```
+
+# MA Plot (Post-normalization)
+
+```{r}
+# Define colors (if not already defined)
+group_colors <- c("Young" = "red", "Middle-Aged" = "green", "Old" = "blue")
+
+# Function to perform pairwise comparison and plot
+plot_pairwise_smear <- function(dge_data, group1, group2, group_colors, title_suffix) {
+  keep <- dge_data$samples$group %in% c(group1, group2)
+  dge_sub <- dge_data[, keep]
+  dge_sub$samples$group <- droplevels(dge_sub$samples$group)
+
+  dge_sub <- estimateDisp(dge_sub)
+
+  et <- exactTest(dge_sub, pair = c(group2, group1))  # Reference is second
+
+  plotSmear(et,
+            de.tags = rownames(topTags(et, n=1000)$table),
+            col = group_colors[dge_sub$samples$group[1]],
+            main = paste(group1, "vs", group2, title_suffix),
+            las = 1, cex.lab = 1.5, cex.axis = 1.2)
+  abline(h = 0, col = "blue", lwd = 2)
+}
+
+# Plot Middle-Aged vs Old
+plot_pairwise_smear(dge.filt, "Middle-Aged", "Old", group_colors, "(Filtered)")
+
+# Plot Young vs Old
+plot_pairwise_smear(dge.filt, "Young", "Old", group_colors, "(Filtered)")
+
+```
+
+# Boxplot Normalization Comparison
+
+```{r}
+par(mfrow = c(1, 2))
+boxplot(cpm(dge, log = TRUE, prior.count = 0.25), main = "Unnormalized", las = 2)
+boxplot(cpm(dge.filt, log = TRUE, prior.count = 0.25), main = "Normalized", las = 2)
+```
+
+# MDS Plot
+
+```{r}
+# Ensure age_group is a factor with correct levels
+age_groups <- factor(samples.info$age_group, levels = c("Young", "Middle-Aged", "Old"))
+
+# Create a color vector for each age group
+group_colors <- setNames(rainbow(length(levels(age_groups))), levels(age_groups))
+
+# Map colors to samples
+sample_colors <- group_colors[age_groups]
+
+# Plot MDS with colors
+plotMDS(dge.filt, col = sample_colors)
+
+# Add legend with correct groups and colors
+legend("topright", legend = levels(age_groups), fill = group_colors, cex = 0.7)
+
+```
+
+# MA Plots for Individual Samples vs Average
+
+```{r}
+par(mfrow = c(1, 2))
+for (i in 1:2) {
+  A <- rowMeans(assays(se.filt)$logCPM)
+  M <- assays(se.filt)$logCPM[, i] - A
+  smoothScatter(A, M, main = colnames(se.filt)[i])
+  abline(h = 0, col = "blue")
+  lo <- lowess(M ~ A)
+  lines(lo$x, lo$y, col = "red")
+}
+```
+
+# Multidimensional Scaling
+
+```{r}
+age_colors <- c("red", "blue", "darkgreen")[as.integer(dge.filt$samples$group)]
+
+plotMDS(dge.filt, col = age_colors, cex = 0.7, main = "MDS by Age Group")
+legend("topright", legend = levels(dge.filt$samples$group),
+       fill = c("red", "blue", "darkgreen"), inset = 0.05, cex = 0.7)
+```
+
+# Optional: Filter Specific Samples
+
+```{r eval=FALSE}
+# maskbad <- colnames(se) %in% c("badSample1", "badSample2")
+# se.filt <- se.filt[, !maskbad]
+# dge.filt <- dge.filt[, !maskbad]
+```

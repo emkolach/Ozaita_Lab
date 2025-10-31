@@ -1,0 +1,182 @@
+
+---
+title: "Exploratory DGE Analysis"
+author: "Emily"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+library(SummarizedExperiment)
+library(biomaRt)
+library(tximport)
+library(edgeR)
+
+```
+
+## Load Data
+
+```{r load-data}
+# Assuming 'samples.info' is already loaded with sample info
+mm39.biomart <- useMart("ensembl", "mmusculus_gene_ensembl") #database of mus musculus, version GRCm39
+mm39.tx2gene <- getBM(attributes = c("ensembl_transcript_id_version", "ensembl_gene_id_version"), 
+                      mart = mm39.biomart, 
+                      useCache = FALSE)
+length(unique(mm39.tx2gene$ensembl_transcript_id_version)) #There are 278375 unique transcripts in the database, now there are 278369 unique transcripts
+length(unique(mm39.tx2gene$ensembl_gene_id_version)) #There are 78317 genes in the database, now there are 78317 genes
+
+samples.info <- read.csv("~/Documents/AO_Lab/Laura_Project/DGE_Files/samples_info_aging.csv")
+base_path <- "~/Documents/AO_Lab/Laura_Project/DGE_Files/nopseudogene_salmon"
+files <- file.path(base_path, samples.info$sample_id, "quant.sf")
+
+# Import transcript-level counts summarized to gene-level
+txi.genes <- tximport(files, 
+                      type = "salmon", 
+                      tx2gene = mm39.tx2gene)
+
+# Assign column names to the counts matrix
+colnames(txi.genes$counts) <- samples.info$sample_id
+
+# Ensure txi.genes is already loaded in your environment
+# txi.genes <- ...
+
+dim(txi.genes$counts)
+head(txi.genes$counts[, 1:5])
+summary(txi.genes$counts)
+hist(rowSums(txi.genes$counts > 0), main = "Genes expressed per sample")
+```
+
+## Sample Metadata Processing
+
+```{r metadata}
+head(samples.info)
+colnames(samples.info)
+
+samples.info$age_group <- sub("_.*", "", samples.info$sample_id)
+samples.info$age_group <- factor(
+  samples.info$age_group,
+  levels = c("3M", "10M", "18M"),
+  labels = c("Young", "Middle-Aged", "Old")
+)
+
+table(samples.info$age_group)
+```
+
+## Create DGE Object
+
+```{r create-dge}
+dge <- DGEList(counts = txi.genes$counts)
+dge$samples$group <- samples.info$age_group
+```
+
+## Filter Lowly Expressed Genes
+
+```{r filtering}
+keep <- filterByExpr(dge, group = dge$samples$group)
+dge <- dge[keep, , keep.lib.sizes = FALSE]
+```
+
+## Normalize and Log-Transform
+
+```{r normalization}
+dge <- calcNormFactors(dge)
+logCPM <- cpm(dge, log = TRUE)
+```
+
+## Expression Variation Plots
+
+```{r variance-plots}
+meanUnloggedExp <- rowMeans(dge$counts)
+sdUnloggedExp <- apply(dge$counts, 1, sd)
+
+meanLoggedExp <- rowMeans(logCPM)
+sdLoggedExp <- apply(logCPM, 1, sd)
+
+par(mfrow = c(1, 2))
+plot(meanUnloggedExp, sdUnloggedExp, pch = ".", cex = 3,
+     xlab = "Unlogged mean expression", ylab = "SD")
+lines(lowess(meanUnloggedExp, sdUnloggedExp), col = "red", lwd = 2)
+
+plot(meanLoggedExp, sdLoggedExp, pch = ".", cex = 3,
+     xlab = "Logged mean expression", ylab = "SD")
+lines(lowess(meanLoggedExp, sdLoggedExp, f = 0.25), col = "red", lwd = 2)
+```
+
+## Fold Change Calculation
+
+```{r fold-change}
+youngExp <- rowMeans(logCPM[, samples.info$age_group == "Young"], na.rm = TRUE)
+oldExp <- rowMeans(logCPM[, samples.info$age_group == "Old"], na.rm = TRUE)
+
+logFC <- oldExp - youngExp
+FC <- 2^logFC
+
+head(logFC)
+```
+
+## Fold Change Plots
+
+```{r fc-plots}
+par(mfrow = c(1, 2))
+plot(youngExp, oldExp, xlab = "Young (3M)", ylab = "Old (18M)", main = "Average LogCPM by Age", pch = ".", cex = 4)
+plot((youngExp + oldExp)/2, oldExp - youngExp,
+     xlab = "Average logCPM", ylab = "LogFC (Old - Young)", pch = ".", cex = 4)
+```
+
+## Differential Expression Testing
+
+```{r de-testing}
+design <- model.matrix(~ age_group, data = samples.info)
+
+dge <- estimateDisp(dge, design)
+fit <- glmQLFit(dge, design)
+
+qlf_10M_vs_3M <- glmQLFTest(fit, coef = 2)
+qlf_18M_vs_3M <- glmQLFTest(fit, coef = 3)
+
+tab <- topTags(qlf_18M_vs_3M, n = Inf)$table
+```
+
+## Multiple Testing Correction
+
+```{r adjust-pvalues}
+tab$FDRpvalue <- p.adjust(tab$PValue, method = "fdr")
+tab$BonfPvalue <- p.adjust(tab$PValue, method = "bonferroni")
+tab$FDRcutoff <- (1:nrow(tab) * 0.05) / nrow(tab)
+
+plot(tab$logFC, -log10(tab$PValue), pch = ".", cex = 3,
+     xlab = "Log fold-change (18M vs 3M)", ylab = "-log10(p-value)", las = 1)
+abline(h = -log10(max(tab$PValue[tab$FDRpvalue <= 0.05])), lty = 2)
+```
+
+## Top Differentially Expressed Genes
+
+```{r top-de-genes}
+log2fc <- tab$logFC
+ranking <- order(abs(log2fc), decreasing = TRUE)
+
+# Replace with your gene symbols if needed
+# rowData(lclse)$symbol must be defined or removed
+result <- data.frame(
+  Log2FC = round(log2fc[ranking], 3),
+  FC = round(2^log2fc[ranking], 3),
+  `1/FC` = round(2^(-log2fc[ranking]), 3),
+  # row.names = rowData(lclse)$symbol[ranking],  # comment out if undefined
+  check.names = FALSE
+)
+
+head(result, 10)
+```
+
+## Additional Plots
+
+```{r additional-plots}
+plotMD(qlf_10M_vs_3M, main = "MA plot: 10M vs 3M")
+plotMD(qlf_18M_vs_3M, main = "MA plot: 18M vs 3M")
+
+logCPM <- cpm(dge, log = TRUE)
+pr <- prcomp(t(logCPM))
+plot(pr$x[,1], pr$x[,2], col = samples.info$age_group, pch = 16,
+     xlab = "PC1", ylab = "PC2", main = "PCA of logCPM", cex = 0.7)
+legend("topright", legend = levels(samples.info$age_group), col = 1:3, pch = 16, cex = 0.7)
+```

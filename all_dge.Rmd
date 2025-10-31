@@ -1,0 +1,2203 @@
+---
+title: "all_dge"
+author: "Emily"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    theme: united
+date: "`r Sys.Date()`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+
+```{r include=FALSE}
+library(biomaRt)
+library(tximport)
+library(DESeq2)
+library(edgeR)
+library(ggplot2)
+library(ggsci)
+library(geneplotter)
+library(reshape2)
+library(pheatmap)
+library(openxlsx)
+library(clusterProfiler)
+library(org.Mm.eg.db)
+library(ggpubr)
+library(ggbreak)
+library(tools)
+library(kableExtra)
+library(dplyr)       
+```
+
+```{r include = FALSE, echo=FALSE}
+# Assuming 'samples.info' is already loaded with sample info
+mm39.biomart <- useMart("ensembl", "mmusculus_gene_ensembl") #database of mus musculus, version GRCm39
+mm39.tx2gene <- getBM(attributes = c("ensembl_transcript_id_version", "ensembl_gene_id_version"), 
+                      mart = mm39.biomart, 
+                      useCache = FALSE)
+length(unique(mm39.tx2gene$ensembl_transcript_id_version)) #There are 278375 unique transcripts in the database, now there are 278369 unique transcripts
+length(unique(mm39.tx2gene$ensembl_gene_id_version)) #There are 78317 genes in the database, now there are 78317 genes
+```
+
+```{r include=FALSE}
+# Importing quantification files into R (tximport)
+
+#Loading samples info
+samples.info <- read.csv("~/Documents/AO_Lab/Laura_Project/DGE_Files/samples_info_aging.csv")
+
+# Define the base path
+base_path <- "~/Documents/AO_Lab/Laura_Project/DGE_Files/nopseudogene_salmon"
+
+# Construct the full paths to each file
+files <- file.path(base_path, samples.info$sample_id, "quant.sf")
+
+all(file.exists(files)) #check that all files exist
+
+#Import transcript-level information summarized to the gene-level.
+txi.genes <- tximport(files, 
+                      type = "salmon", #where the counts came
+                      tx2gene = mm39.tx2gene) #the dataframe to summarize transcripts into genes
+
+
+names(txi.genes)
+
+colnames(txi.genes$counts) <- samples.info$sample_id
+
+samples.info$age_group <- sub("_.*", "", samples.info$sample_id)
+
+
+samples.info$age_group <- factor(samples.info$age_group,
+                                 levels = c("3M", "10M", "18M"),
+                                 labels = c("Young", "Middle-Aged", "Old"))
+```
+# Quality control before Differential Gene Expression Analysis
+
+```{r include=FALSE}
+# Extract and recode age group from sample IDs
+#Define the colours to each sample
+# Example: Creating logCPM from counts
+# Create SummarizedExperiment object
+se <- SummarizedExperiment(assays = list(counts = txi.genes$counts),
+                           colData = samples.info)
+
+
+# Construct DGEList object
+dge <- DGEList(counts = assays(se)$counts)
+dge$samples$group <- samples.info$group  # Adjust group column name if needed
+
+CPM <- cpm(dge)
+logCPM <- cpm(dge, log = TRUE, prior.count = 0.25)
+assays(se, withDimnames = FALSE)$logCPM <- logCPM
+
+
+mask <- rowMeans(logCPM) > 1
+se.filt <- se[mask, ]
+dge.filt <- dge[mask, ]
+
+# Assign the group variable (e.g., age_group) to the DGEList object
+dge.filt$samples$group <- samples.info$age_group
+
+
+pal <- c("#E0E0E0", "#807F83", "black")
+
+
+# Assign your color palette to the age groups
+age_colors <- setNames(pal, c("Young", "Middle-Aged", "Old"))
+
+# Apply colors to the samples
+samples.info$Colour <- age_colors[as.character(samples.info$age_group)]
+
+
+samples.info$Preparation <- c(rep("Young adult", 5), rep("Middle-aged", 5), rep("Old", 5))
+
+dge <- DGEList(counts=txi.genes$counts, group=samples.info$condition)
+dge <- calcNormFactors(dge)
+dge$logCPM <- cpm(dge, log=TRUE)
+
+```
+
+## Library sizes
+
+```{r echo=FALSE}
+
+par(mar = c(5, 4, 4, 5), xpd = TRUE)
+order <- order(dge$sample$lib.size)
+barplot(dge$sample$lib.size[order]/1e6,
+        col = samples.info$Colour[order], 
+        main = "Library sizes", 
+        ylab = "Millions of reads", 
+        names.arg = samples.info$sample_id[order],
+        las = 2,
+        ylim = c(0,18))
+legend("topright", inset=c(-0.1,-0.1), legend=unique(samples.info$Preparation),  fill=unique(samples.info$Colour), bty = "n", cex = 0.7)
+
+```
+
+## Multidensity
+
+```{r echo=FALSE, figures-side, fig.show="hold", out.width="50%", results='hide'}
+
+par(mfrow=c(1, 2), mar=c(4, 5, 1, 1))
+
+multidensity(as.list(as.data.frame(logCPM)), xlab="log2 CPM", legend = NULL)
+
+# Create raw CPM matrix
+CPM <- cpm(dge)
+
+# Use CPM to compute average expression per gene
+avgexp <- rowMeans(CPM)
+
+# Filter to keep genes with avg CPM > 1
+mask <- avgexp > 1
+
+# Use the logCPM values already stored in dge
+filtered_logCPM <- dge$logCPM[mask, ]
+
+# Plot filtered logCPM
+multidensity(as.list(as.data.frame(filtered_logCPM)),
+             xlab = "log2 CPM (filtered)",
+             legend = NULL)
+
+```
+# Filter Visualization
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+par(mar = c(4, 5, 1, 1))
+avgexp <- rowMeans(assays(se)$logCPM)
+filt_avgexp <- rowMeans(assays(se.filt)$logCPM)
+
+h <- hist(avgexp,
+          xlab = expression("Expression level (" * log[2] * " CPM)"),
+          main = "",
+          las = 1,
+          col = "grey")
+
+filtered_counts <- table(cut(filt_avgexp, breaks = h$breaks))
+mapply(function(i, count) {
+  rect(h$breaks[i], 0, h$breaks[i + 1], count,
+       col = adjustcolor("darkred", 0.7),
+       border = NA)
+}, seq_along(h$mids), as.numeric(filtered_counts))
+
+legend("topright",
+       legend = c("All genes", "Filtered genes"),
+       fill = c("grey", "darkred"),
+       border = NA)
+```
+# TMM Normalization
+
+```{r, echo=FALSE}
+dge.filt <- calcNormFactors(dge.filt)
+dge.filt$samples$norm.lib.size <- dge.filt$samples$lib.size * dge.filt$samples$norm.factors
+```
+
+# MA Plot (Post-normalization)
+
+```{r, echo=FALSE, message=FALSE, warning=FALSE}
+# Define colors (if not already defined)
+group_colors <- c("Young" = "red", "Middle-Aged" = "green", "Old" = "blue")
+
+# Function to perform pairwise comparison and plot
+plot_pairwise_smear <- function(dge_data, group1, group2, group_colors, title_suffix) {
+  keep <- dge_data$samples$group %in% c(group1, group2)
+  dge_sub <- dge_data[, keep]
+  dge_sub$samples$group <- droplevels(dge_sub$samples$group)
+
+  dge_sub <- estimateDisp(dge_sub)
+
+  et <- exactTest(dge_sub, pair = c(group2, group1))  # Reference is second
+
+  plotSmear(et,
+            de.tags = rownames(topTags(et, n=1000)$table),
+            col = group_colors[dge_sub$samples$group[1]],
+            main = paste(group1, "vs", group2, title_suffix),
+            las = 1, cex.lab = 1.5, cex.axis = 1.2)
+  abline(h = 0, col = "blue", lwd = 2)
+}
+
+# Plot Middle-Aged vs Old
+plot_pairwise_smear(dge.filt, "Middle-Aged", "Old", group_colors, "(Filtered)")
+
+# Plot Young vs Old
+plot_pairwise_smear(dge.filt, "Young", "Old", group_colors, "(Filtered)")
+
+```
+# Covariate Analysis
+```{r echo=FALSE}
+
+
+
+
+
+
+```
+# Multidimensional Scaling
+
+```{r echo=FALSE}
+# MDS plot
+plotMDS(dge.filt, col = samples.info$Colour, cex = 0.7, main = "MDS by Age Group")
+
+# Add legend using the correct age group colors
+legend("topright",
+       legend = names(age_colors),
+       fill = age_colors,
+       title = "Age Group",
+       inset = c(-0.05, -0.05),
+       cex = 0.6,
+       y.intersp = 0.8,  # vertical spacing
+       x.intersp = 0.5,  # horizontal spacing
+       bty = "n",
+       xpd = TRUE)
+
+```
+
+## Gene expression distribution 
+
+```{r gene-expression-boxplot, fig.height=6, fig.width=12, echo=FALSE}
+par(mar = c(10, 5, 4, 2), xpd = TRUE)  # Increase bottom margin
+
+boxplot(filtered_logCPM,
+        main = "Gene expression distribution",
+        col = samples.info$Colour,
+        ylab = bquote(~Log[2]~"CPM"),
+        cex = 0.65, 
+        las = 2)
+
+# Add legend grouped by age group
+legend("topright",
+       legend = levels(samples.info$age_group),
+       inset = c(0, 0),
+       fill = age_colors,
+       title = "Age Group",
+       bty = "n",
+       cex = 0.8)
+
+```
+```{r include=FALSE}
+# Creating DESeqDataSet for DGE (DESeq2)
+
+#DESeqDataSet construction
+dds.genes <- DESeqDataSetFromTximport(txi.genes, 
+                                      colData = samples.info,
+                                      design = ~Preparation)
+dim(dds.genes) 
+#It has 21,959 rows (genes) and 15 columns (samples)
+
+#Pre-filter low counts genes
+keep.genes <- rowSums(counts(dds.genes)) > 1
+dds.genes <- dds.genes[keep.genes,] #reduce the memory size of the data object while filtering low count genes
+dim(dds.genes) 
+
+#Now it has 17,973 rows (genes) and 6 columns (samples)
+
+#Standard differential expression analysis
+dge <- DESeq(dds.genes)
+
+```
+
+# Quality control after Differential Gene Expression Analysis and filtering low expressed genes (rowSums > 1)
+
+```{r include=FALSE}
+
+#Apply rlog transformation for the quality assesment
+rld <- rlog(dds.genes, blind=TRUE)
+
+#Obtain rlog matrix from the object
+rld.mat <- assay(rld)
+
+#Compute pairwise correlation values
+rld.cor <- cor(rld.mat)
+```
+
+## PCA 
+
+```{r echo=FALSE, message=FALSE}
+
+rld$Preparation <- factor(rld$Preparation, levels = c("Young adult", "Middle-aged", "Old"))
+
+pca_plot <- DESeq2::plotPCA(rld, intgroup="Preparation")
+
+pca_plot +
+  labs(title = "PCA Plot",
+       x = "PC1",
+       y = "PC2") +
+  scale_color_manual(values = c("black", "black", "black"),  # Colores para el borde
+                     name = "Preparation") +
+  scale_fill_manual(values = unique(samples.info$Colour),   # Colores para el relleno
+                    name = "Preparation") +
+  scale_shape_manual(values = c(21, 21, 21),  # Formas con relleno
+                     name = "Preparation") +
+  theme_minimal() +
+  theme(plot.title = element_text(size = 16, face = "bold", hjust = 0.5),
+        axis.title = element_text(size = 14),
+        legend.title = element_text(size = 12),
+        legend.text = element_text(size = 11),
+        plot.margin = margin(5, 10, 10, 10, "pt")) +
+  geom_point(aes(shape = Preparation, color = Preparation, fill = Preparation), 
+             size = 4, stroke = 0.8)
+
+```
+
+# Hierarchical clustering
+
+```{r echo=FALSE}
+
+colnames(rld.cor) <- c(samples.info$sample_id)
+
+row.names(rld.cor) <- c(samples.info$sample_id)
+
+pheatmap(rld.cor, cluster_rows = TRUE, cluster_cols = TRUE)
+```
+## Differential Expression Analysis with limma
+
+```{r limma, echo=FALSE, message=FALSE, warning=FALSE}
+# Set sample IDs as rownames to align with logCPM columns
+rownames(samples.info) <- samples.info$sample_id
+
+# Create design matrix with 'Young' as the reference level
+design <- model.matrix(~ age_group, data = samples.info)
+
+# Fit linear model and compute empirical Bayes statistics
+fit <- lmFit(logCPM, design)
+fit <- eBayes(fit)
+
+# Extract DE genes for each contrast (coefficients correspond to age groups)
+tt_middle <- topTable(fit, coef = 2, n = Inf)  # Middle-Aged vs Young
+tt_old <- topTable(fit, coef = 3, n = Inf)     # Old vs Young
+
+# Filter DE genes with adjusted p-value < 0.1
+DEgenes_middle <- rownames(tt_middle)[tt_middle$adj.P.Val < 0.1]
+DEgenes_old <- rownames(tt_old)[tt_old$adj.P.Val < 0.1]
+
+# Create a design matrix exactly as before
+design <- model.matrix(~ age_group, data = samples.info)
+
+# Make a copy and fix column names temporarily
+design2 <- design
+colnames(design2) <- make.names(colnames(design2))
+
+# Now create contrast using fixed names
+contrast_matrix <- makeContrasts(
+  Old_vs_Middle = age_groupOld - age_groupMiddle.Aged,
+  levels = design2
+)
+
+# Fit with original design, but apply contrasts using contrast_matrix
+fit <- lmFit(logCPM, design)
+fit2 <- contrasts.fit(fit, contrast_matrix)
+fit2 <- eBayes(fit2)
+
+# Extract results for Old_vs_Middle contrast
+tt_old_vs_middle <- topTable(fit2, coef = "Old_vs_Middle", n = Inf)
+DEgenes_old_vs_middle <- rownames(tt_old_vs_middle)[tt_old_vs_middle$adj.P.Val < 0.1]
+
+# Report the number of DE genes in each contrast
+de_counts <- c(
+  "Old vs Middle-Aged"      = length(DEgenes_old_vs_middle),
+  "Middle-Aged vs Young"    = length(DEgenes_middle),
+  "Old vs Young"            = length(DEgenes_old)
+)
+print(de_counts)
+```
+
+## Functional Enrichment Analysis (GOstats)
+
+```{r gostats, results='asis', message=FALSE, warning=FALSE, echo=FALSE}
+library(org.Mm.eg.db)
+library(GOstats)
+library(AnnotationDbi)
+library(knitr)
+
+run_GO_enrichment <- function(DEgenes, geneUniverse, ontology = "BP", pvalCutoff = 0.05) {
+  DEgenes_base <- sub("\\.\\d+$", "", DEgenes)
+  geneUniverse_base <- sub("\\.\\d+$", "", geneUniverse)
+  
+  DEgenes_entrez <- mapIds(org.Mm.eg.db, keys=DEgenes_base, column="ENTREZID",
+                          keytype="ENSEMBL", multiVals="first")
+  DEgenes_entrez <- DEgenes_entrez[!is.na(DEgenes_entrez)]
+  
+  geneUniverse_entrez <- mapIds(org.Mm.eg.db, keys=geneUniverse_base, column="ENTREZID",
+                               keytype="ENSEMBL", multiVals="first")
+  geneUniverse_entrez <- geneUniverse_entrez[!is.na(geneUniverse_entrez)]
+  
+  params <- new("GOHyperGParams", 
+                geneIds = DEgenes_entrez,
+                universeGeneIds = geneUniverse_entrez,
+                annotation = "org.Mm.eg.db", 
+                ontology = ontology, 
+                pvalueCutoff = pvalCutoff, 
+                testDirection = "over")
+  
+  hgOver <- hyperGTest(params)
+  return(hgOver)
+}
+
+# Assuming these vectors are already defined
+DEgenes_old_vs_young <- DEgenes_old
+DEgenes_middle_vs_young <- DEgenes_middle
+DEgenes_old_vs_middle <- DEgenes_old_vs_middle
+
+geneUniverse <- rownames(logCPM)
+
+# Run GO enrichment
+go_results <- list(
+  "Old vs Young" = run_GO_enrichment(DEgenes_old_vs_young, geneUniverse),
+  "Middle-Aged vs Young" = run_GO_enrichment(DEgenes_middle_vs_young, geneUniverse),
+  "Old vs Middle-Aged" = run_GO_enrichment(DEgenes_old_vs_middle, geneUniverse)
+)
+
+# Now the loop to print styled tables:
+for (comparison in names(go_results)) {
+  # Turn GOstats summary into a data.frame
+  summary_df <- as.data.frame(summary(go_results[[comparison]]))
+  
+  # Compute FDR (Benjamini–Hochberg) from the raw P-values
+  summary_df <- summary_df %>%
+    mutate(FDR = p.adjust(Pvalue, method = "BH"))
+  
+  # Select only the columns we know exist, in the order we want
+  styled_df <- summary_df %>%
+    select(
+      GOBPID, 
+      Term, 
+      Pvalue, 
+      OddsRatio, 
+      FDR
+    )
+  
+  # Render as a kable with styling and footnote
+  kbl(styled_df,
+      caption = paste0("Table: GO enrichment — ", comparison)) %>%
+    kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+    footnote(
+      general       = paste("Top GO terms (BP) enriched in", comparison, "DE genes."),
+      general_title = paste("Table:", comparison),
+      footnote_as_chunk = TRUE
+    ) %>%
+    print()
+}
+```
+# Age effect (p.adj < 0.1 & log2foldchange > 0)
+
+## Young adult vs Middle-aged
+
+Out of 17,973 we have 6 genes up and 8 down. 
+```{r include=FALSE}
+
+you_mid.dge <- results(dge, contrast = c("Preparation", "Young adult", "Middle-aged"), cooksCutoff = FALSE)
+summary(you_mid.dge)
+
+#out of 17,973 we have 6 up and 8 down. Also 2,091 with low counts
+
+you_mid.dge.total <- data.frame(Ensembl = rownames(you_mid.dge),
+                            baseMean = you_mid.dge$baseMean,
+                            FC = you_mid.dge$log2FoldChange,
+                            pval = you_mid.dge$padj)
+
+you_mid.dge.total.genename <- getBM(filters = "ensembl_gene_id_version", 
+                             attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                             values = you_mid.dge.total[,1], 
+                             mart = mm39.biomart,
+                             useCache = FALSE)
+
+write.xlsx(you_mid.dge.total.genename, "~/Documents/AO_Lab/Laura_Project/DGE_Files/DGE_young_middle_ordencorrecto.xlsx")
+```
+
+```{r echo=FALSE, message=FALSE}
+## Up genes in young adult compared with middle-aged
+
+you_mid.dge.up <- subset(you_mid.dge, padj < 0.1 & log2FoldChange > 0.2)
+
+you_mid.dge.up.df <- as.data.frame(you_mid.dge.up)
+you_mid.dge.up.genename <- getBM(filters = "ensembl_gene_id_version", 
+                             attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                             values = rownames(you_mid.dge.up.df), 
+                             mart = mm39.biomart,
+                             useCache = FALSE)
+matching_indices <- match(rownames(you_mid.dge.up.df), you_mid.dge.up.genename$ensembl_gene_id_version)
+you_mid.dge.up.df$gene_name <- you_mid.dge.up.genename$external_gene_name[matching_indices]
+
+kbl(you_mid.dge.up.df %>%
+      select(gene_name, log2FoldChange, pvalue, padj)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated genes in middle-aged mice compared to young adults.", 
+           general_title = "Table 1: ", 
+           footnote_as_chunk = TRUE)
+
+## Down genes in young adult compared with middle-aged
+
+you_mid.dge.down <- subset(you_mid.dge, padj < 0.1 & log2FoldChange < -0.2)
+
+you_mid.dge.down.df <- as.data.frame(you_mid.dge.down)
+you_mid.dge.down.genename <- getBM(filters = "ensembl_gene_id_version", 
+                               attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                               values = rownames(you_mid.dge.down.df), 
+                               mart = mm39.biomart,
+                               useCache = FALSE)
+matching_indices <- match(rownames(you_mid.dge.down.df), you_mid.dge.down.genename$ensembl_gene_id_version)
+you_mid.dge.down.df$gene_name <- you_mid.dge.down.genename$external_gene_name[matching_indices]
+
+kbl(you_mid.dge.down.df%>%
+      select(gene_name, log2FoldChange, pvalue, padj)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated genes in middle-aged mice compared to young adults.", general_title = "Table 2: ", footnote_as_chunk = T)
+
+```
+
+### Volcano plot representation
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+ggplot(you_mid.dge.total, aes(x = FC, y = -log10(pval))) +
+        geom_point(color = ifelse(-log10(you_mid.dge.total$pval) < -log10(0.05), "grey",
+                                  ifelse(you_mid.dge.total$FC > 0.2, "#B31B21", 
+                                         ifelse(you_mid.dge.total$FC < 0.2, "#1465AC", "grey"))), 
+                   size = 1) +
+        # ggtitle("Synaptosomes vs Hippocampus") +
+        xlab(bquote(~log[2]~"FC")) + 
+        ylab(bquote(~-log[10]~"p-value"))  +
+          geom_vline(
+                xintercept = c(0.2,0.2),
+               col = "gray50",
+              linetype = "longdash",
+             size = 0.3) +
+          geom_vline(
+                xintercept = c(-0.2,-0.2),
+               col = "gray50",
+              linetype = "longdash",
+             size = 0.3) +
+        geom_hline(
+              yintercept = -log10(0.05),
+             col = "gray50",
+            linetype = "longdash",
+           size = 0.3) +
+        ylim(c(0,10)) + 
+        # geom_text(x = -20, y=-log10(0.02), label="p = 0.05", colour = "gray50", size = 4, family = "serif") +
+        theme_classic() +
+        theme(plot.title = element_text(hjust = 0.5), axis.ticks.x.top = element_blank(),
+              axis.line.x.top = element_blank(),
+              axis.text.x.top = element_blank()) 
+      
+```
+## Young adult vs Old
+
+Out of 17,973 we have 28 genes up and 58 down. 
+
+```{r include=FALSE}
+
+you_old.dge <- results(dge, contrast = c("Preparation", "Young adult", "Old"), cooksCutoff = FALSE)
+summary(you_old.dge)
+
+#out of 17,973 we have 28 up and 58 down. Also 2,440 with low counts
+
+you_old.dge.total <- data.frame(Ensembl = rownames(you_old.dge),
+                            baseMean = you_old.dge$baseMean,
+                            FC = you_old.dge$log2FoldChange,
+                            pval = you_old.dge$padj)
+
+you_old.dge.total.genename <- getBM(filters = "ensembl_gene_id_version", 
+                             attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                             values = you_old.dge.total[,1], 
+                             mart = mm39.biomart,
+                             useCache = FALSE)
+
+write.xlsx(you_mid.dge.total.genename, "~/Documents/AO_Lab/Laura_Project/DGE_Files/DGE_young_old_ordencorrecto.xlsx")
+```
+
+```{r echo=FALSE, message=FALSE}
+## Up genes in young adult compared with old
+
+you_old.dge.up <- subset(you_old.dge, padj < 0.1 & log2FoldChange > 0.2)
+
+you_old.dge.up.df <- as.data.frame(you_old.dge.up)
+you_old.dge.up.genename <- getBM(filters = "ensembl_gene_id_version", 
+                             attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                             values = rownames(you_old.dge.up.df), 
+                             mart = mm39.biomart,
+                             useCache = FALSE)
+matching_indices <- match(rownames(you_old.dge.up.df), you_old.dge.up.genename$ensembl_gene_id_version)
+you_old.dge.up.df$gene_name <- you_old.dge.up.genename$external_gene_name[matching_indices]
+
+kbl(you_old.dge.up.df%>%
+      select(gene_name, log2FoldChange, pvalue, padj)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated genes in old mice compared to young adults.", general_title = "Table 3: ", footnote_as_chunk = T) %>%
+  scroll_box(width = "100%", height = "200px")
+
+## Down genes in young adult compared with old
+
+you_old.dge.down <- subset(you_old.dge, padj < 0.1 & log2FoldChange < 0.2)
+
+you_old.dge.down.df <- as.data.frame(you_old.dge.down)
+you_old.dge.down.genename <- getBM(filters = "ensembl_gene_id_version", 
+                               attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                               values = rownames(you_old.dge.down.df), 
+                               mart = mm39.biomart,
+                               useCache = FALSE)
+matching_indices <- match(rownames(you_old.dge.down.df), you_old.dge.down.genename$ensembl_gene_id_version)
+you_old.dge.down.df$gene_name <- you_old.dge.down.genename$external_gene_name[matching_indices]
+
+kbl(you_old.dge.down.df%>%
+      select(gene_name, log2FoldChange, pvalue, padj)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated genes in old mice compared to young adults.", general_title = "Table 4: ", footnote_as_chunk = T) %>%
+  scroll_box(width = "100%", height = "200px")
+
+```
+
+### Volcano plot representation 
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+ggplot(you_old.dge.total, aes(x = FC, y = -log10(pval))) +
+        geom_point(color = ifelse(-log10(you_old.dge.total$pval) < -log10(0.05), "grey",
+                                  ifelse(you_old.dge.total$FC > 0.2, "#B31B21", 
+                                         ifelse(you_old.dge.total$FC < 0.2, "#1465AC", "grey"))), 
+                   size = 1) +
+        # ggtitle("Synaptosomes vs Hippocampus") +
+        xlab(bquote(~log[2]~"FC")) + 
+        ylab(bquote(~-log[10]~"p-value"))  +
+          geom_vline(
+                xintercept = c(0.2,0.2),
+               col = "gray50",
+              linetype = "longdash",
+             size = 0.3) +
+  geom_vline(
+                xintercept = c(-0.2,-0.20),
+               col = "gray50",
+              linetype = "longdash",
+             size = 0.3) +
+        geom_hline(
+              yintercept = -log10(0.05),
+             col = "gray50",
+            linetype = "longdash",
+           size = 0.3) +
+        # ylim(c(0,10)) + 
+        # geom_text(x = -20, y=-log10(0.02), label="p = 0.05", colour = "gray50", size = 4, family = "serif") +
+        theme_classic() +
+        theme(plot.title = element_text(hjust = 0.5), axis.ticks.x.top = element_blank(),
+              axis.line.x.top = element_blank(),
+              axis.text.x.top = element_blank()) 
+      
+```
+
+## Middle-aged vs Old
+
+Out of 17,973 we have 4 genes up and 9 down. 
+
+```{r include=FALSE}
+
+mid_old.dge <- results(dge, contrast = c("Preparation", "Middle-aged", "Old"), cooksCutoff = FALSE)
+summary(mid_old.dge)
+
+#out of 17,973 we have 4 up and 9 down. Also 3,136 with low counts
+
+mid_old.dge.total <- data.frame(Ensembl = rownames(mid_old.dge),
+                            baseMean = mid_old.dge$baseMean,
+                            FC = mid_old.dge$log2FoldChange,
+                            pval = mid_old.dge$padj)
+
+mid_old.dge.total.genename <- getBM(filters = "ensembl_gene_id_version", 
+                             attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                             values = mid_old.dge.total[,1], 
+                             mart = mm39.biomart,
+                             useCache = FALSE)
+
+write.xlsx(mid_old.dge.total.genename, "~/Documents/AO_Lab/Laura_Project/DGE_Files/DGE_middle_old_ordencorrecto.xlsx")
+```
+
+```{r echo=FALSE, message=FALSE}
+## Up genes in middle-aged compared with old
+
+mid_old.dge.up <- subset(mid_old.dge, padj < 0.1 & log2FoldChange > 0.2)
+
+mid_old.dge.up.df <- as.data.frame(mid_old.dge.up)
+mid_old.dge.up.genename <- getBM(filters = "ensembl_gene_id_version", 
+                             attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                             values = rownames(mid_old.dge.up.df), 
+                             mart = mm39.biomart,
+                             useCache = FALSE)
+matching_indices <- match(rownames(mid_old.dge.up.df), mid_old.dge.up.genename$ensembl_gene_id_version)
+mid_old.dge.up.df$gene_name <- mid_old.dge.up.genename$external_gene_name[matching_indices]
+
+kbl(mid_old.dge.up.df%>%
+      select(gene_name, log2FoldChange, pvalue, padj)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated genes in old mice compared to middle aged.", general_title = "Table 5: ", footnote_as_chunk = T)
+
+## Down genes in middle-aged compared with old
+
+mid_old.dge.down <- subset(mid_old.dge, padj < 0.1 & log2FoldChange < 0.2)
+
+mid_old.dge.down.df <- as.data.frame(mid_old.dge.down)
+mid_old.dge.down.genename <- getBM(filters = "ensembl_gene_id_version", 
+                               attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                               values = rownames(mid_old.dge.down.df), 
+                               mart = mm39.biomart,
+                               useCache = FALSE)
+matching_indices <- match(rownames(mid_old.dge.down.df), mid_old.dge.down.genename$ensembl_gene_id_version)
+mid_old.dge.down.df$gene_name <- mid_old.dge.down.genename$external_gene_name[matching_indices]
+
+kbl(mid_old.dge.down.df%>%
+      select(gene_name, log2FoldChange, pvalue, padj)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated genes in old mice compared to middle aged.", general_title = "Table 6: ", footnote_as_chunk = T)
+
+```
+
+### Volcano plot representation
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+ggplot(mid_old.dge.total, aes(x = FC, y = -log10(pval))) +
+        geom_point(color = ifelse(-log10(mid_old.dge.total$pval) < -log10(0.05), "grey",
+                                  ifelse(mid_old.dge.total$FC > 0.2, "#B31B21", 
+                                         ifelse(mid_old.dge.total$FC < 0.2, "#1465AC", "grey"))), 
+                   size = 1) +
+        # ggtitle("Synaptosomes vs Hippocampus") +
+        xlab(bquote(~log[2]~"FC")) + 
+        ylab(bquote(~-log[10]~"p-value"))  +
+          geom_vline(
+                xintercept = c(0.2,0.2),
+               col = "gray50",
+              linetype = "longdash",
+             size = 0.3) +
+  geom_vline(
+                xintercept = c(-0.2,-0.2),
+               col = "gray50",
+              linetype = "longdash",
+             size = 0.3) +
+        geom_hline(
+              yintercept = -log10(0.05),
+             col = "gray50",
+            linetype = "longdash",
+           size = 0.3) +
+        # ylim(c(0,10)) + 
+        # geom_text(x = -20, y=-log10(0.02), label="p = 0.05", colour = "gray50", size = 4, family = "serif") +
+        theme_classic() +
+        theme(plot.title = element_text(hjust = 0.5), axis.ticks.x.top = element_blank(),
+              axis.line.x.top = element_blank(),
+              axis.text.x.top = element_blank()) 
+      
+```
+
+# Enrichment analysis in terms of BP, CC, MF and KEGG (p.adj < 0.1 & log2foldchange > 0)
+
+The representations are based on gene count ordered by p-adjusted (only showing the top 15 if there are more).
+
+```{r include=FALSE}
+
+#Define a function to remove version
+no.version <- function(x)(substr(x, 1, 18))
+
+```
+
+## Young adult vs Middle-aged
+
+### Up regulated terms
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+###### Up regulation enrichment ######
+dge.you_mid.up.bp <- enrichGO(unique(no.version(rownames(you_mid.dge.up))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "BP", 
+                          universe = unique(no.version(you_mid.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.you_mid.up.cc <- enrichGO(unique(no.version(rownames(you_mid.dge.up))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "CC", 
+                          universe = unique(no.version(you_mid.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.you_mid.up.mf <- enrichGO(unique(no.version(rownames(you_mid.dge.up))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "MF", 
+                          universe = unique(no.version(you_mid.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.you_mid.up.kegg <- enrichKEGG(you_mid.dge.up.genename$entrezgene_id, 
+                              organism = "mmu", 
+                              pvalueCutoff = 0.05, 
+                              minGSSize = 5)
+
+dge.you_mid.up.bp.df <- data.frame(dge.you_mid.up.bp)
+dge.you_mid.up.bp.df$Description <- factor(dge.you_mid.up.bp.df$Description, levels = dge.you_mid.up.bp.df$Description[order(-dge.you_mid.up.bp.df$p.adjust)])
+
+dge.you_mid.up.cc.df <- data.frame(dge.you_mid.up.cc)
+dge.you_mid.up.cc.df$Description <- factor(dge.you_mid.up.cc.df$Description, levels = dge.you_mid.up.cc.df$Description[order(-dge.you_mid.up.cc.df$p.adjust)])
+
+dge.you_mid.up.mf.df <- data.frame(dge.you_mid.up.mf)
+dge.you_mid.up.mf.df$Description <- factor(dge.you_mid.up.mf.df$Description, levels = dge.you_mid.up.mf.df$Description[order(-dge.you_mid.up.mf.df$p.adjust)])
+
+dge.you_mid.up.kegg.df <- data.frame(dge.you_mid.up.kegg)
+dge.you_mid.up.kegg.df$Description <- factor(dge.you_mid.up.kegg.df$Description, levels = dge.you_mid.up.kegg.df$Description[order(-dge.you_mid.up.kegg.df$p.adjust)])
+
+```
+
+#### Molecular Function
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+kbl(dge.you_mid.up.mf.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated MF terms in young adults vs middle-aged mice.", general_title = "Table 7: ", footnote_as_chunk = T) 
+
+ggplot(dge.you_mid.up.mf.df[1:14,], aes(x = Count, y = Description)) +
+  geom_col(fill = "#AB2C26") +  
+  ggtitle("MF up Young-adult vs Middle-aged") +
+  xlab("Count") + 
+  ylab("GO Description") +
+  theme_classic() 
+```
+
+#### KEGG
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+kbl(dge.you_mid.up.kegg.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated KEGG terms in young adults vs middle-aged mice.", general_title = "Table 8: ", footnote_as_chunk = T) 
+
+ggplot(dge.you_mid.up.kegg.df[1:6,], aes(x = Count, y = Description)) +
+  geom_col(fill = "#AB2C26") +  
+  ggtitle("KEGG up Young-adult vs Middle-aged") +
+  xlab("Count") + 
+  ylab("GO Description") +
+  theme_classic()
+
+```
+
+### Down regulated terms
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+###### Down regulation enrichment ######
+dge.you_mid.down.bp <- enrichGO(unique(no.version(rownames(you_mid.dge.down))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "BP", 
+                            universe = unique(no.version(you_mid.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+dge.you_mid.down.mf <- enrichGO(unique(no.version(rownames(you_mid.dge.down))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "MF", 
+                            universe = unique(no.version(you_mid.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+dge.you_mid.down.cc <- enrichGO(unique(no.version(rownames(you_mid.dge.down))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "CC", 
+                            universe = unique(no.version(you_mid.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+
+dge.you_mid.down.kegg <- enrichKEGG(you_mid.dge.down.genename$entrezgene_id, 
+                                organism = "mmu", 
+                                pvalueCutoff = 0.05, 
+                                minGSSize = 5)
+
+dge.you_mid.down.bp.df <- data.frame(dge.you_mid.down.bp)
+dge.you_mid.down.bp.df$Description <- factor(dge.you_mid.down.bp.df$Description, levels = dge.you_mid.down.bp.df$Description[order(-dge.you_mid.down.bp.df$p.adjust)])
+
+dge.you_mid.down.mf.df <- data.frame(dge.you_mid.down.mf)
+dge.you_mid.down.mf.df$Description <- factor(dge.you_mid.down.mf.df$Description, levels = dge.you_mid.down.mf.df$Description[order(-dge.you_mid.down.mf.df$p.adjust)])
+
+dge.you_mid.down.cc.df <- data.frame(dge.you_mid.down.cc)
+dge.you_mid.down.cc.df$Description <- factor(dge.you_mid.down.cc.df$Description, levels = dge.you_mid.down.cc.df$Description[order(-dge.you_mid.down.cc.df$p.adjust)])
+
+dge.you_mid.down.kegg.df <- data.frame(dge.you_mid.down.kegg)
+dge.you_mid.down.kegg.df$Description <- factor(dge.you_mid.down.kegg.df$Description, levels = dge.you_mid.down.kegg.df$Description[order(-dge.you_mid.down.kegg.df$p.adjust)])
+
+```
+#### Biological Function
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+### Representation base on gene count ordered by p adjusted
+
+kbl(dge.you_mid.down.bp.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated BP terms in young adults vs middle-aged mice.", general_title = "Table 9: ", footnote_as_chunk = T) 
+
+ggplot(dge.you_mid.down.bp.df, aes(x = Count, y = Description)) +
+        geom_col(fill = "#1465AC") + 
+        ggtitle("BP down Young-adult vs Middle-aged") +
+        xlab("Count") + 
+        ylab("GO Description")+
+        theme_classic() + 
+  theme(axis.text.y = element_text(size = 6))
+```
+
+#### Molecular Function
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+kbl(dge.you_mid.down.mf.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated MF terms in young adults vs middle-aged mice.", general_title = "Table 10: ", footnote_as_chunk = T) 
+
+ggplot(dge.you_mid.down.mf.df, aes(x = Count, y = Description)) +
+  geom_col(fill = "#1465AC") + 
+  ggtitle("MF down Young-adult vs Middle-aged") +
+  xlab("Count") + 
+  ylab("GO Description")+
+  theme_classic() 
+```
+
+## Young adult vs Old
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+###### Up regulation enrichment ######
+dge.you_old.up.bp <- enrichGO(unique(no.version(rownames(you_old.dge.up))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "BP", 
+                          universe = unique(no.version(you_old.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.you_old.up.cc <- enrichGO(unique(no.version(rownames(you_old.dge.up))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "CC", 
+                          universe = unique(no.version(you_old.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.you_old.up.mf <- enrichGO(unique(no.version(rownames(you_old.dge.up))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "MF", 
+                          universe = unique(no.version(you_old.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.you_old.up.kegg <- enrichKEGG(you_old.dge.up.genename$entrezgene_id, 
+                              organism = "mmu", 
+                              pvalueCutoff = 0.05, 
+                              minGSSize = 5)
+
+dge.you_old.up.bp.df <- data.frame(dge.you_old.up.bp)
+dge.you_old.up.bp.df$Description <- factor(dge.you_old.up.bp.df$Description, levels = dge.you_old.up.bp.df$Description[order(-dge.you_old.up.bp.df$p.adjust)])
+
+dge.you_old.up.cc.df <- data.frame(dge.you_old.up.cc)
+dge.you_old.up.cc.df$Description <- factor(dge.you_old.up.cc.df$Description, levels = dge.you_old.up.cc.df$Description[order(-dge.you_old.up.cc.df$p.adjust)])
+
+dge.you_old.up.mf.df <- data.frame(dge.you_old.up.mf)
+dge.you_old.up.mf.df$Description <- factor(dge.you_old.up.mf.df$Description, levels = dge.you_old.up.mf.df$Description[order(-dge.you_old.up.mf.df$p.adjust)])
+
+dge.you_old.up.kegg.df <- data.frame(dge.you_old.up.kegg)
+dge.you_old.up.kegg.df$Description <- factor(dge.you_old.up.kegg.df$Description, levels = dge.you_old.up.kegg.df$Description[order(-dge.you_old.up.kegg.df$p.adjust)])
+
+```
+
+### Down regulated terms
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+###### Down regulation enrichment ######
+dge.you_old.down.bp <- enrichGO(unique(no.version(rownames(you_old.dge.down))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "BP", 
+                            universe = unique(no.version(you_old.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+dge.you_old.down.mf <- enrichGO(unique(no.version(rownames(you_old.dge.down))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "MF", 
+                            universe = unique(no.version(you_old.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+dge.you_old.down.cc <- enrichGO(unique(no.version(rownames(you_old.dge.down))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "CC", 
+                            universe = unique(no.version(you_old.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+
+dge.you_old.down.kegg <- enrichKEGG(you_old.dge.down.genename$entrezgene_id, 
+                                organism = "mmu", 
+                                pvalueCutoff = 0.05, 
+                                minGSSize = 5)
+
+dge.you_old.down.bp.df <- data.frame(dge.you_old.down.bp)
+dge.you_old.down.bp.df$Description <- factor(dge.you_old.down.bp.df$Description, levels = dge.you_old.down.bp.df$Description[order(-dge.you_old.down.bp.df$p.adjust)])
+
+dge.you_old.down.mf.df <- data.frame(dge.you_old.down.mf)
+dge.you_old.down.mf.df$Description <- factor(dge.you_old.down.mf.df$Description, levels = dge.you_old.down.mf.df$Description[order(-dge.you_old.down.mf.df$p.adjust)])
+
+dge.you_old.down.cc.df <- data.frame(dge.you_old.down.cc)
+dge.you_old.down.cc.df$Description <- factor(dge.you_old.down.cc.df$Description, levels = dge.you_old.down.cc.df$Description[order(-dge.you_old.down.cc.df$p.adjust)])
+
+dge.you_old.down.kegg.df <- data.frame(dge.you_old.down.kegg)
+dge.you_old.down.kegg.df$Description <- factor(dge.you_old.down.kegg.df$Description, levels = dge.you_old.down.kegg.df$Description[order(-dge.you_old.down.kegg.df$p.adjust)])
+
+```
+
+#### Biological Function
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+### Representation base on gene count ordered by p adjusted
+
+kbl(dge.you_old.down.bp.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated BP terms in young adults vs old mice.", general_title = "Table 12: ", footnote_as_chunk = T) %>%
+  scroll_box(width = "100%", height = "200px")
+
+ggplot(dge.you_old.down.bp.df[1:15,], aes(x = Count, y = Description)) +
+        geom_col(fill = "#1465AC") + 
+        ggtitle("BP down Young-adult vs Old") +
+        xlab("Count") + 
+        ylab("GO Description")+
+        theme_classic() + 
+  theme(axis.text.y = element_text(size = 7))
+```
+
+#### Molecular Function
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+kbl(dge.you_old.down.mf.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated MF terms in young adults vs old mice.", general_title = "Table 13: ", footnote_as_chunk = T) 
+
+ggplot(dge.you_old.down.mf.df, aes(x = Count, y = Description)) +
+  geom_col(fill = "#1465AC") + 
+  ggtitle("MF down Young-adult vs Old") +
+  xlab("Count") + 
+  ylab("GO Description")+
+  theme_classic() 
+```
+
+#### Cellular Component
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+kbl(dge.you_old.down.cc.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated CC terms in young adults vs old mice.", general_title = "Table 14: ", footnote_as_chunk = T) 
+
+ggplot(dge.you_old.down.cc.df, aes(x = Count, y = Description)) +
+  geom_col(fill = "#1465AC") + 
+  ggtitle("CC down Young-adult vs Old") +
+  xlab("Count") + 
+  ylab("GO Description")+
+  theme_classic() 
+```
+
+#### KEGG
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+kbl(dge.you_old.down.kegg.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated KEGG terms in young adults vs old mice.", general_title = "Table 15: ", footnote_as_chunk = T) 
+
+ggplot(dge.you_old.down.kegg.df, aes(x = Count, y = Description)) +
+  geom_col(fill = "#1465AC") + 
+  ggtitle("KEGG down Young-adult vs Old") +
+  xlab("Count") + 
+  ylab("GO Description")+
+  theme_classic() 
+
+```
+## Middle-aged vs Old
+
+### Up regulated terms
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+###### Up regulation enrichment ######
+dge.mid_old.up.bp <- enrichGO(unique(no.version(rownames(mid_old.dge.up))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "BP", 
+                          universe = unique(no.version(mid_old.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.mid_old.up.cc <- enrichGO(unique(no.version(rownames(mid_old.dge.up))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "CC", 
+                          universe = unique(no.version(mid_old.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.mid_old.up.mf <- enrichGO(unique(no.version(rownames(mid_old.dge.up))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "MF", 
+                          universe = unique(no.version(mid_old.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.mid_old.up.kegg <- enrichKEGG(mid_old.dge.up.genename$entrezgene_id, 
+                              organism = "mmu", 
+                              pvalueCutoff = 0.05, 
+                              minGSSize = 5)
+
+dge.mid_old.up.bp.df <- data.frame(dge.mid_old.up.bp)
+dge.mid_old.up.bp.df$Description <- factor(dge.mid_old.up.bp.df$Description, levels = dge.mid_old.up.bp.df$Description[order(-dge.mid_old.up.bp.df$p.adjust)])
+
+dge.mid_old.up.cc.df <- data.frame(dge.mid_old.up.cc)
+dge.mid_old.up.cc.df$Description <- factor(dge.mid_old.up.cc.df$Description, levels = dge.mid_old.up.cc.df$Description[order(-dge.mid_old.up.cc.df$p.adjust)])
+
+dge.mid_old.up.mf.df <- data.frame(dge.mid_old.up.mf)
+dge.mid_old.up.mf.df$Description <- factor(dge.mid_old.up.mf.df$Description, levels = dge.mid_old.up.mf.df$Description[order(-dge.mid_old.up.mf.df$p.adjust)])
+
+dge.mid_old.up.kegg.df <- data.frame(dge.mid_old.up.kegg)
+dge.mid_old.up.kegg.df$Description <- factor(dge.mid_old.up.kegg.df$Description, levels = dge.mid_old.up.kegg.df$Description[order(-dge.mid_old.up.kegg.df$p.adjust)])
+
+```
+
+#### Biological Process
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+### Representation base on gene count ordered by p adjusted
+
+kbl(dge.mid_old.up.bp.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated BP terms in middle-aged vs old mice.", general_title = "Table 16: ", footnote_as_chunk = T) 
+
+ggplot(dge.mid_old.up.bp.df[1:15,], aes(x = Count, y = Description)) +
+  geom_col(fill = "#AB2C26") +  
+  ggtitle("BP up Middle-aged vs Old") +
+  xlab("Count") + 
+  ylab("GO Description") +
+  theme_classic() 
+```
+
+#### Molecular Function
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+kbl(dge.mid_old.up.mf.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated MF terms in middle-aged vs old mice.", general_title = "Table 17: ", footnote_as_chunk = T) 
+
+ggplot(dge.mid_old.up.mf.df, aes(x = Count, y = Description)) +
+  geom_col(fill = "#AB2C26") +  
+  ggtitle("MF up Middle-aged vs Old") +
+  xlab("Count") + 
+  ylab("GO Description") +
+  theme_classic() 
+
+```
+
+#### KEGG
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+kbl(dge.mid_old.up.kegg.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated KEGG terms in middle-aged vs old mice.", general_title = "Table 18: ", footnote_as_chunk = T) 
+
+ggplot(dge.mid_old.up.kegg.df, aes(x = Count, y = Description)) +
+  geom_col(fill = "#AB2C26") +  
+  ggtitle("KEGG up Middle-aged vs Old") +
+  xlab("Count") + 
+  ylab("GO Description") +
+  theme_classic()
+
+```
+
+### Down regulated terms
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+###### Down regulation enrichment ######
+dge.mid_old.down.bp <- enrichGO(unique(no.version(rownames(mid_old.dge.down))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "BP", 
+                            universe = unique(no.version(mid_old.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+dge.mid_old.down.mf <- enrichGO(unique(no.version(rownames(mid_old.dge.down))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "MF", 
+                            universe = unique(no.version(mid_old.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+dge.mid_old.down.cc <- enrichGO(unique(no.version(rownames(mid_old.dge.down))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "CC", 
+                            universe = unique(no.version(mid_old.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+
+dge.mid_old.down.kegg <- enrichKEGG(mid_old.dge.down.genename$entrezgene_id, 
+                                organism = "mmu", 
+                                pvalueCutoff = 0.05, 
+                                minGSSize = 5)
+
+dge.mid_old.down.bp.df <- data.frame(dge.mid_old.down.bp)
+dge.mid_old.down.bp.df$Description <- factor(dge.mid_old.down.bp.df$Description, levels = dge.mid_old.down.bp.df$Description[order(-dge.mid_old.down.bp.df$p.adjust)])
+
+dge.mid_old.down.mf.df <- data.frame(dge.mid_old.down.mf)
+dge.mid_old.down.mf.df$Description <- factor(dge.mid_old.down.mf.df$Description, levels = dge.mid_old.down.mf.df$Description[order(-dge.mid_old.down.mf.df$p.adjust)])
+
+dge.mid_old.down.cc.df <- data.frame(dge.mid_old.down.cc)
+dge.mid_old.down.cc.df$Description <- factor(dge.mid_old.down.cc.df$Description, levels = dge.mid_old.down.cc.df$Description[order(-dge.mid_old.down.cc.df$p.adjust)])
+
+dge.mid_old.down.kegg.df <- data.frame(dge.mid_old.down.kegg)
+dge.mid_old.down.kegg.df$Description <- factor(dge.mid_old.down.kegg.df$Description, levels = dge.mid_old.down.kegg.df$Description[order(-dge.mid_old.down.kegg.df$p.adjust)])
+
+```
+
+#### Biological Process
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+### Representation base on gene count ordered by p adjusted
+
+kbl(dge.mid_old.down.bp.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated BP terms in middle-aged vs old mice.", general_title = "Table 19: ", footnote_as_chunk = T) %>%
+  scroll_box(width = "100%", height = "200px")
+
+ggplot(dge.mid_old.down.bp.df[1:15,], aes(x = Count, y = Description)) +
+        geom_col(fill = "#1465AC") + 
+        ggtitle("BP down Middle-aged vs Old") +
+        xlab("Count") + 
+        ylab("GO Description")+
+        theme_classic() + 
+  theme(axis.text.y = element_text(size = 7))
+```
+
+#### Molecular Function
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+kbl(dge.mid_old.down.mf.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated MF terms in middle-aged vs old mice.", general_title = "Table 20: ", footnote_as_chunk = T) %>%
+  scroll_box(width = "100%", height = "200px")
+
+ggplot(dge.mid_old.down.mf.df[1:15,], aes(x = Count, y = Description)) +
+  geom_col(fill = "#1465AC") + 
+  ggtitle("MF down Middle-aged vs Old") +
+  xlab("Count") + 
+  ylab("GO Description")+
+  theme_classic() 
+```
+
+#### Cellular Component
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+kbl(dge.mid_old.down.cc.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated CC terms in middle-aged vs old mice.", general_title = "Table 21: ", footnote_as_chunk = T) 
+
+ggplot(dge.mid_old.down.cc.df, aes(x = Count, y = Description)) +
+  geom_col(fill = "#1465AC") + 
+  ggtitle("CC down Middle-aged vs Old") +
+  xlab("Count") + 
+  ylab("GO Description")+
+  theme_classic() 
+
+```
+# Age effect (p.adj < 0.05 & log2foldchange > 0.2)
+
+## Young adult vs Middle-aged
+
+Out of 17,973 we have 2 genes up and 8 down. 
+
+```{r include=FALSE}
+
+you_mid.dge <- results(dge, contrast = c("Preparation", "Young adult", "Middle-aged"), cooksCutoff = FALSE)
+summary(you_mid.dge)
+
+you_mid.dge.total <- data.frame(Ensembl = rownames(you_mid.dge),
+                            baseMean = you_mid.dge$baseMean,
+                            FC = you_mid.dge$log2FoldChange,
+                            pval = you_mid.dge$padj)
+
+you_mid.dge.total.genename <- getBM(filters = "ensembl_gene_id_version", 
+                             attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                             values = you_mid.dge.total[,1], 
+                             mart = mm39.biomart,
+                             useCache = FALSE)
+```
+
+```{r echo=FALSE, message=FALSE}
+## Up genes in young adult compared with middle-aged
+
+you_mid.dge.up_0.05 <- subset(you_mid.dge, padj < 0.05 & log2FoldChange > 0.2)
+
+you_mid.dge.up.df_0.05 <- as.data.frame(you_mid.dge.up_0.05)
+you_mid.dge.up.genename_0.05 <- getBM(filters = "ensembl_gene_id_version", 
+                             attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                             values = rownames(you_mid.dge.up.df_0.05), 
+                             mart = mm39.biomart,
+                             useCache = FALSE)
+matching_indices_0.05 <- match(rownames(you_mid.dge.up.df_0.05), you_mid.dge.up.genename_0.05$ensembl_gene_id_version)
+you_mid.dge.up.df_0.05$gene_name <- you_mid.dge.up.genename_0.05$external_gene_name[matching_indices_0.05]
+
+kbl(you_mid.dge.up.df_0.05 %>%
+      select(gene_name, log2FoldChange, pvalue, padj)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated genes between young adult and middle-aged mice.", 
+           general_title = "Table 22: ", 
+           footnote_as_chunk = TRUE)
+
+## Down genes in young adult compared with middle-aged
+
+you_mid.dge.down_0.05 <- subset(you_mid.dge, padj < 0.05 & log2FoldChange < 0.2)
+
+you_mid.dge.down.df_0.05 <- as.data.frame(you_mid.dge.down_0.05)
+you_mid.dge.down.genename_0.05 <- getBM(filters = "ensembl_gene_id_version", 
+                               attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                               values = rownames(you_mid.dge.down.df_0.05), 
+                               mart = mm39.biomart,
+                               useCache = FALSE)
+matching_indices_0.05 <- match(rownames(you_mid.dge.down.df_0.05), you_mid.dge.down.genename_0.05$ensembl_gene_id_version)
+you_mid.dge.down.df_0.05$gene_name <- you_mid.dge.down.genename_0.05$external_gene_name[matching_indices_0.05]
+
+kbl(you_mid.dge.down.df_0.05%>%
+      select(gene_name, log2FoldChange, pvalue, padj)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated genes between young adult and middle-aged mice.", general_title = "Table 23: ", footnote_as_chunk = T)
+
+```
+
+### Volcano plot representation
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+ggplot(you_mid.dge.total, aes(x = FC, y = -log10(pval))) +
+        geom_point(color = ifelse(-log10(you_mid.dge.total$pval) < -log10(0.05), "grey",
+                                  ifelse(you_mid.dge.total$FC > 0.2, "#B31B21", 
+                                         ifelse(you_mid.dge.total$FC < 0.2, "#1465AC", "grey"))), 
+                   size = 1) +
+        # ggtitle("Synaptosomes vs Hippocampus") +
+        xlab(bquote(~log[2]~"FC")) + 
+        ylab(bquote(~-log[10]~"p-value"))  +
+          geom_vline(
+                xintercept = c(-0.2,0.2),
+               col = "gray50",
+              linetype = "longdash",
+             size = 0.3) +
+        geom_hline(
+              yintercept = -log10(0.05),
+             col = "gray50",
+            linetype = "longdash",
+           size = 0.3) +
+        ylim(c(0,10)) + 
+        # geom_text(x = -20, y=-log10(0.02), label="p = 0.05", colour = "gray50", size = 4, family = "serif") +
+        theme_classic() +
+        theme(plot.title = element_text(hjust = 0.5), axis.ticks.x.top = element_blank(),
+              axis.line.x.top = element_blank(),
+              axis.text.x.top = element_blank()) 
+      
+```
+
+## Young adult vs Old
+
+Out of 17,973 we have 19 genes up and 34 down. 
+
+```{r include=FALSE}
+
+you_old.dge <- results(dge, contrast = c("Preparation", "Young adult", "Old"), cooksCutoff = FALSE)
+summary(you_old.dge)
+
+#out of 17,973 we have 28 up and 58 down. Also 2,440 with low counts
+
+you_old.dge.total <- data.frame(Ensembl = rownames(you_old.dge),
+                            baseMean = you_old.dge$baseMean,
+                            FC = you_old.dge$log2FoldChange,
+                            pval = you_old.dge$padj)
+
+you_old.dge.total.genename <- getBM(filters = "ensembl_gene_id_version", 
+                             attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                             values = you_old.dge.total[,1], 
+                             mart = mm39.biomart,
+                             useCache = FALSE)
+
+#write.xlsx(you_old.dge.total.genename, "/scratch/lab_neurophar/shared_data/Macrogen_Jan25/DGE_analysis/DGE_young_old.xlsx")
+```
+
+```{r echo=FALSE, message=FALSE}
+## Up genes in young adult compared with old
+
+you_old.dge.up_0.05 <- subset(you_old.dge, padj < 0.05 & log2FoldChange > 0.2)
+
+you_old.dge.up.df_0.05 <- as.data.frame(you_old.dge.up_0.05)
+you_old.dge.up.genename_0.05 <- getBM(filters = "ensembl_gene_id_version", 
+                             attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                             values = rownames(you_old.dge.up.df_0.05), 
+                             mart = mm39.biomart,
+                             useCache = FALSE)
+matching_indices_0.05 <- match(rownames(you_old.dge.up.df_0.05), you_old.dge.up.genename_0.05$ensembl_gene_id_version)
+you_old.dge.up.df_0.05$gene_name <- you_old.dge.up.genename_0.05$external_gene_name[matching_indices_0.05]
+
+kbl(you_old.dge.up.df_0.05%>%
+      select(gene_name, log2FoldChange, pvalue, padj)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated genes between young adult and old mice.", general_title = "Table 24: ", footnote_as_chunk = T) %>%
+  scroll_box(width = "100%", height = "200px")
+
+## Down genes in young adult compared with old
+
+you_old.dge.down_0.05 <- subset(you_old.dge, padj < 0.05 & log2FoldChange < 0.2)
+
+you_old.dge.down.df_0.05 <- as.data.frame(you_old.dge.down_0.05)
+you_old.dge.down.genename_0.05 <- getBM(filters = "ensembl_gene_id_version", 
+                               attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                               values = rownames(you_old.dge.down.df_0.05), 
+                               mart = mm39.biomart,
+                               useCache = FALSE)
+matching_indices_0.05 <- match(rownames(you_old.dge.down.df_0.05), you_old.dge.down.genename_0.05$ensembl_gene_id_version)
+you_old.dge.down.df_0.05$gene_name <- you_old.dge.down.genename_0.05$external_gene_name[matching_indices_0.05]
+
+kbl(you_old.dge.down.df_0.05%>%
+      select(gene_name, log2FoldChange, pvalue, padj)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated genes between young adult and old mice.", general_title = "Table 25: ", footnote_as_chunk = T) %>%
+  scroll_box(width = "100%", height = "200px")
+
+```
+
+### Volcano plot representation 
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+ggplot(you_old.dge.total, aes(x = FC, y = -log10(pval))) +
+        geom_point(color = ifelse(-log10(you_old.dge.total$pval) < -log10(0.05), "grey",
+                                  ifelse(you_old.dge.total$FC > 0.2, "#B31B21", 
+                                         ifelse(you_old.dge.total$FC < 0.2, "#1465AC", "grey"))), 
+                   size = 1) +
+        # ggtitle("Synaptosomes vs Hippocampus") +
+        xlab(bquote(~log[2]~"FC")) + 
+        ylab(bquote(~-log[10]~"p-value"))  +
+          geom_vline(
+                xintercept = c(-0.2,0.2),
+               col = "gray50",
+              linetype = "longdash",
+             size = 0.3) +
+        geom_hline(
+              yintercept = -log10(0.05),
+             col = "gray50",
+            linetype = "longdash",
+           size = 0.3) +
+        # ylim(c(0,10)) + 
+        # geom_text(x = -20, y=-log10(0.02), label="p = 0.05", colour = "gray50", size = 4, family = "serif") +
+        theme_classic() +
+        theme(plot.title = element_text(hjust = 0.5), axis.ticks.x.top = element_blank(),
+              axis.line.x.top = element_blank(),
+              axis.text.x.top = element_blank()) 
+      
+```
+
+## Middle-aged vs Old
+
+Out of 17,973 we have 2 genes up and 4 down. 
+
+```{r include=FALSE}
+
+mid_old.dge <- results(dge, contrast = c("Preparation", "Middle-aged", "Old"), cooksCutoff = FALSE)
+summary(mid_old.dge)
+
+#out of 17,973 we have 4 up and 9 down. Also 3,136 with low counts
+
+mid_old.dge.total <- data.frame(Ensembl = rownames(mid_old.dge),
+                            baseMean = mid_old.dge$baseMean,
+                            FC = mid_old.dge$log2FoldChange,
+                            pval = mid_old.dge$padj)
+
+mid_old.dge.total.genename <- getBM(filters = "ensembl_gene_id_version", 
+                             attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                             values = mid_old.dge.total[,1], 
+                             mart = mm39.biomart,
+                             useCache = FALSE)
+
+#write.xlsx(mid_old.dge.total.genename, "/scratch/lab_neurophar/shared_data/Macrogen_Jan25/DGE_analysis/DGE_middle_old.xlsx")
+```
+
+```{r echo=FALSE, message=FALSE}
+## Up genes in middle-aged compared with old
+
+mid_old.dge.up_0.05 <- subset(mid_old.dge, padj < 0.05 & log2FoldChange > 0.2)
+
+mid_old.dge.up.df_0.05 <- as.data.frame(mid_old.dge.up_0.05)
+mid_old.dge.up.genename_0.05 <- getBM(filters = "ensembl_gene_id_version", 
+                             attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                             values = rownames(mid_old.dge.up.df_0.05), 
+                             mart = mm39.biomart,
+                             useCache = FALSE)
+matching_indices_0.05 <- match(rownames(mid_old.dge.up.df_0.05), mid_old.dge.up.genename_0.05$ensembl_gene_id_version)
+mid_old.dge.up.df_0.05$gene_name <- mid_old.dge.up.genename_0.05$external_gene_name[matching_indices_0.05]
+
+kbl(mid_old.dge.up.df_0.05%>%
+      select(gene_name, log2FoldChange, pvalue, padj)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated genes between middle-aged and old mice.", general_title = "Table 26: ", footnote_as_chunk = T)
+
+## Down genes in middle-aged compared with old
+
+mid_old.dge.down_0.05 <- subset(mid_old.dge, padj < 0.05 & log2FoldChange < 0.2)
+
+mid_old.dge.down.df_0.05 <- as.data.frame(mid_old.dge.down_0.05)
+mid_old.dge.down.genename_0.05 <- getBM(filters = "ensembl_gene_id_version", 
+                               attributes = c("ensembl_gene_id_version", "external_gene_name", "entrezgene_id"),
+                               values = rownames(mid_old.dge.down.df_0.05), 
+                               mart = mm39.biomart,
+                               useCache = FALSE)
+matching_indices_0.05 <- match(rownames(mid_old.dge.down.df_0.05), mid_old.dge.down.genename_0.05$ensembl_gene_id_version)
+mid_old.dge.down.df_0.05$gene_name <- mid_old.dge.down.genename_0.05$external_gene_name[matching_indices_0.05]
+
+kbl(mid_old.dge.down.df_0.05%>%
+      select(gene_name, log2FoldChange, pvalue, padj)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated genes between middle-aged and old mice.", general_title = "Table 27: ", footnote_as_chunk = T)
+
+```
+
+### Volcano plot representation
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+ggplot(mid_old.dge.total, aes(x = FC, y = -log10(pval))) +
+        geom_point(color = ifelse(-log10(mid_old.dge.total$pval) < -log10(0.05), "grey",
+                                  ifelse(mid_old.dge.total$FC > 0.2, "#B31B21", 
+                                         ifelse(mid_old.dge.total$FC < 0.2, "#1465AC", "grey"))), 
+                   size = 1) +
+        # ggtitle("Synaptosomes vs Hippocampus") +
+        xlab(bquote(~log[2]~"FC")) + 
+        ylab(bquote(~-log[10]~"p-value"))  +
+          geom_vline(
+                xintercept = c(-0.2,0.2),
+               col = "gray50",
+              linetype = "longdash",
+             size = 0.3) +
+        geom_hline(
+              yintercept = -log10(0.05),
+             col = "gray50",
+            linetype = "longdash",
+           size = 0.3) +
+        # ylim(c(0,10)) + 
+        # geom_text(x = -20, y=-log10(0.02), label="p = 0.05", colour = "gray50", size = 4, family = "serif") +
+        theme_classic() +
+        theme(plot.title = element_text(hjust = 0.5), axis.ticks.x.top = element_blank(),
+              axis.line.x.top = element_blank(),
+              axis.text.x.top = element_blank()) 
+      
+```
+
+# Enrichment analysis in terms of BP, CC, MF and KEGG (p.adj < 0.05 & log2foldchange > 0.2)
+
+The representations are based on gene count ordered by p-adjusted (only showing the top 15 if there are more).
+
+```{r include=FALSE}
+
+#Define a function to remove version
+no.version <- function(x)(substr(x, 1, 18))
+
+```
+
+## Young adult vs Middle-aged
+
+### Up regulated terms
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+###### Up regulation enrichment ######
+dge.you_mid.up.bp_0.05 <- enrichGO(unique(no.version(rownames(you_mid.dge.up_0.05))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "BP", 
+                          universe = unique(no.version(you_mid.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.you_mid.up.cc_0.05 <- enrichGO(unique(no.version(rownames(you_mid.dge.up_0.05))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "CC", 
+                          universe = unique(no.version(you_mid.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.you_mid.up.mf_0.05 <- enrichGO(unique(no.version(rownames(you_mid.dge.up_0.05))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "MF", 
+                          universe = unique(no.version(you_mid.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.you_mid.up.kegg_0.05 <- enrichKEGG(you_mid.dge.up.genename_0.05$entrezgene_id, 
+                              organism = "mmu", 
+                              pvalueCutoff = 0.05, 
+                              minGSSize = 5)
+
+dge.you_mid.up.bp.df_0.05 <- data.frame(dge.you_mid.up.bp_0.05)
+dge.you_mid.up.bp.df_0.05$Description <- factor(dge.you_mid.up.bp.df_0.05$Description, levels = dge.you_mid.up.bp.df_0.05$Description[order(-dge.you_mid.up.bp.df_0.05$p.adjust)])
+
+dge.you_mid.up.cc.df_0.05 <- data.frame(dge.you_mid.up.cc_0.05)
+# dge.you_mid.up.cc.df_0.05$Description <- factor(dge.you_mid.up.cc.df_0.05$Description, levels = dge.you_mid.up.cc.df_0.05$Description[order(-dge.you_mid.up.cc.df_0.05$p.adjust)])
+
+dge.you_mid.up.mf.df_0.05 <- data.frame(dge.you_mid.up.mf_0.05)
+dge.you_mid.up.mf.df_0.05$Description <- factor(dge.you_mid.up.mf.df_0.05$Description, levels = dge.you_mid.up.mf.df_0.05$Description[order(-dge.you_mid.up.mf.df_0.05$p.adjust)])
+
+dge.you_mid.up.kegg.df_0.05 <- data.frame(dge.you_mid.up.kegg_0.05)
+# dge.you_mid.up.kegg.df_0.05$Description <- factor(dge.you_mid.up.kegg.df_0.05$Description, levels = dge.you_mid.up.kegg.df_0.05$Description[order(-dge.you_mid.up.kegg.df_0.05$p.adjust)])
+
+```
+
+#### Biological Process
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+### Representation base on gene count ordered by p adjusted
+
+kbl(dge.you_mid.up.bp.df_0.05%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated BP terms in young adults vs middle-aged mice.", general_title = "Table 28: ", footnote_as_chunk = T) 
+
+ggplot(dge.you_mid.up.bp.df_0.05, aes(x = Count, y = Description)) +
+  geom_col(fill = "#AB2C26") +  
+  ggtitle("BP up Young-adult vs Middle-aged") +
+  xlab("Count") + 
+  ylab("GO Description") +
+  theme_classic() 
+
+```
+
+#### Molecular Function
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+kbl(dge.you_mid.up.mf.df%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated MF terms in young adults vs middle-aged mice.", general_title = "Table 29: ", footnote_as_chunk = T) 
+
+ggplot(dge.you_mid.up.mf.df, aes(x = Count, y = Description)) +
+  geom_col(fill = "#AB2C26") +  
+  ggtitle("MF up Young-adult vs Middle-aged") +
+  xlab("Count") + 
+  ylab("GO Description") +
+  theme_classic()
+
+```
+
+### Down regulated terms
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+###### Down regulation enrichment ######
+dge.you_mid.down.bp_0.05 <- enrichGO(unique(no.version(rownames(you_mid.dge.down_0.05))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "BP", 
+                            universe = unique(no.version(you_mid.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+dge.you_mid.down.mf_0.05 <- enrichGO(unique(no.version(rownames(you_mid.dge.down_0.05))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "MF", 
+                            universe = unique(no.version(you_mid.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+dge.you_mid.down.cc_0.05 <- enrichGO(unique(no.version(rownames(you_mid.dge.down_0.05))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "CC", 
+                            universe = unique(no.version(you_mid.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+
+dge.you_mid.down.kegg_0.05 <- enrichKEGG(you_mid.dge.down.genename_0.05$entrezgene_id, 
+                                organism = "mmu", 
+                                pvalueCutoff = 0.05, 
+                                minGSSize = 5)
+
+dge.you_mid.down.bp.df_0.05 <- data.frame(dge.you_mid.down.bp_0.05)
+dge.you_mid.down.bp.df_0.05$Description <- factor(dge.you_mid.down.bp.df_0.05$Description, levels = dge.you_mid.down.bp.df_0.05$Description[order(-dge.you_mid.down.bp.df_0.05$p.adjust)])
+
+dge.you_mid.down.mf.df_0.05 <- data.frame(dge.you_mid.down.mf_0.05)
+dge.you_mid.down.mf.df_0.05$Description <- factor(dge.you_mid.down.mf.df_0.05$Description, levels = dge.you_mid.down.mf.df_0.05$Description[order(-dge.you_mid.down.mf.df_0.05$p.adjust)])
+
+dge.you_mid.down.cc.df_0.05 <- data.frame(dge.you_mid.down.cc_0.05)
+dge.you_mid.down.cc.df_0.05$Description <- factor(dge.you_mid.down.cc.df_0.05$Description, levels = dge.you_mid.down.cc.df_0.05$Description[order(-dge.you_mid.down.cc.df_0.05$p.adjust)])
+
+dge.you_mid.down.kegg.df_0.05 <- data.frame(dge.you_mid.down.kegg_0.05)
+dge.you_mid.down.kegg.df_0.05$Description <- factor(dge.you_mid.down.kegg.df_0.05$Description, levels = dge.you_mid.down.kegg.df_0.05$Description[order(-dge.you_mid.down.kegg.df_0.05$p.adjust)])
+
+```
+
+#### Biological Function
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+### Representation base on gene count ordered by p adjusted
+
+kbl(dge.you_mid.down.bp.df_0.05%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated BP terms in young adults vs middle-aged mice.", general_title = "Table 30: ", footnote_as_chunk = T) 
+
+ggplot(dge.you_mid.down.bp.df_0.05, aes(x = Count, y = Description)) +
+        geom_col(fill = "#1465AC") + 
+        ggtitle("BP down Young-adult vs Middle-aged") +
+        xlab("Count") + 
+        ylab("GO Description")+
+        theme_classic() + 
+  theme(axis.text.y = element_text(size = 6))
+
+```
+
+#### Molecular Function
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+kbl(dge.you_mid.down.mf.df_0.05%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated MF terms in young adults vs middle-aged mice.", general_title = "Table 31: ", footnote_as_chunk = T) 
+
+ggplot(dge.you_mid.down.mf.df_0.05, aes(x = Count, y = Description)) +
+  geom_col(fill = "#1465AC") + 
+  ggtitle("MF down Young-adult vs Middle-aged") +
+  xlab("Count") + 
+  ylab("GO Description")+
+  theme_classic() 
+
+```
+
+#### Cellular Component
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+kbl(dge.you_mid.down.cc.df_0.05%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated CC terms in young adults vs middle-aged mice.", general_title = "Table 32: ", footnote_as_chunk = T) 
+
+ggplot(dge.you_mid.down.cc.df_0.05, aes(x = Count, y = Description)) +
+  geom_col(fill = "#1465AC") + 
+  ggtitle("CC down Young-adult vs Middle-aged") +
+  xlab("Count") + 
+  ylab("GO Description")+
+  theme_classic() 
+
+```
+
+## Young adult vs Old
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+###### Up regulation enrichment ######
+dge.you_old.up.bp_0.05 <- enrichGO(unique(no.version(rownames(you_old.dge.up_0.05))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "BP", 
+                          universe = unique(no.version(you_old.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.you_old.up.cc_0.05 <- enrichGO(unique(no.version(rownames(you_old.dge.up_0.05))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "CC", 
+                          universe = unique(no.version(you_old.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.you_old.up.mf_0.05 <- enrichGO(unique(no.version(rownames(you_old.dge.up_0.05))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "MF", 
+                          universe = unique(no.version(you_old.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.you_old.up.kegg_0.05 <- enrichKEGG(you_old.dge.up.genename_0.05$entrezgene_id, 
+                              organism = "mmu", 
+                              pvalueCutoff = 0.05, 
+                              minGSSize = 5)
+
+dge.you_old.up.bp.df_0.05 <- data.frame(dge.you_old.up.bp_0.05)
+dge.you_old.up.bp.df_0.05$Description <- factor(dge.you_old.up.bp.df_0.05$Description, levels = dge.you_old.up.bp.df_0.05$Description[order(-dge.you_old.up.bp.df_0.05$p.adjust)])
+
+dge.you_old.up.cc.df_0.05 <- data.frame(dge.you_old.up.cc_0.05)
+dge.you_old.up.cc.df_0.05$Description <- factor(dge.you_old.up.cc.df_0.05$Description, levels = dge.you_old.up.cc.df_0.05$Description[order(-dge.you_old.up.cc.df_0.05$p.adjust)])
+
+dge.you_old.up.mf.df_0.05 <- data.frame(dge.you_old.up.mf_0.05)
+dge.you_old.up.mf.df_0.05$Description <- factor(dge.you_old.up.mf.df_0.05$Description, levels = dge.you_old.up.mf.df_0.05$Description[order(-dge.you_old.up.mf.df_0.05$p.adjust)])
+
+dge.you_old.up.kegg.df_0.05 <- data.frame(dge.you_old.up.kegg_0.05)
+dge.you_old.up.kegg.df_0.05$Description <- factor(dge.you_old.up.kegg.df_0.05$Description, levels = dge.you_old.up.kegg.df_0.05$Description[order(-dge.you_old.up.kegg.df_0.05$p.adjust)])
+
+```
+
+### Down regulated terms
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+###### Down regulation enrichment ######
+dge.you_old.down.bp_0.05 <- enrichGO(unique(no.version(rownames(you_old.dge.down_0.05))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "BP", 
+                            universe = unique(no.version(you_old.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+dge.you_old.down.mf_0.05 <- enrichGO(unique(no.version(rownames(you_old.dge.down_0.05))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "MF", 
+                            universe = unique(no.version(you_old.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+dge.you_old.down.cc_0.05 <- enrichGO(unique(no.version(rownames(you_old.dge.down_0.05))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "CC", 
+                            universe = unique(no.version(you_old.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+
+dge.you_old.down.kegg_0.05 <- enrichKEGG(you_old.dge.down.genename_0.05$entrezgene_id, 
+                                organism = "mmu", 
+                                pvalueCutoff = 0.05, 
+                                minGSSize = 5)
+
+dge.you_old.down.bp.df_0.05 <- data.frame(dge.you_old.down.bp_0.05)
+dge.you_old.down.bp.df_0.05$Description <- factor(dge.you_old.down.bp.df_0.05$Description, levels = dge.you_old.down.bp.df_0.05$Description[order(-dge.you_old.down.bp.df_0.05$p.adjust)])
+
+dge.you_old.down.mf.df_0.05 <- data.frame(dge.you_old.down.mf_0.05)
+dge.you_old.down.mf.df_0.05$Description <- factor(dge.you_old.down.mf.df_0.05$Description, levels = dge.you_old.down.mf.df_0.05$Description[order(-dge.you_old.down.mf.df_0.05$p.adjust)])
+
+dge.you_old.down.cc.df_0.05 <- data.frame(dge.you_old.down.cc_0.05)
+dge.you_old.down.cc.df_0.05$Description <- factor(dge.you_old.down.cc.df_0.05$Description, levels = dge.you_old.down.cc.df_0.05$Description[order(-dge.you_old.down.cc.df_0.05$p.adjust)])
+
+dge.you_old.down.kegg.df_0.05 <- data.frame(dge.you_old.down.kegg_0.05)
+dge.you_old.down.kegg.df_0.05$Description <- factor(dge.you_old.down.kegg.df_0.05$Description, levels = dge.you_old.down.kegg.df_0.05$Description[order(-dge.you_old.down.kegg.df_0.05$p.adjust)])
+
+```
+
+#### Biological Function
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+### Representation base on gene count ordered by p adjusted
+
+kbl(dge.you_old.down.bp.df_0.05%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated BP terms in young adults vs old mice.", general_title = "Table 33: ", footnote_as_chunk = T) %>%
+  scroll_box(width = "100%", height = "200px")
+
+ggplot(dge.you_old.down.bp.df_0.05[1:15,], aes(x = Count, y = Description)) +
+        geom_col(fill = "#1465AC") + 
+        ggtitle("BP down Young-adult vs Old") +
+        xlab("Count") + 
+        ylab("GO Description")+
+        theme_classic() + 
+  theme(axis.text.y = element_text(size = 7))
+```
+
+#### KEGG
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+kbl(dge.you_old.down.kegg.df_0.05%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated KEGG terms in young adults vs old mice.", general_title = "Table 34: ", footnote_as_chunk = T) 
+
+ggplot(dge.you_old.down.kegg.df_0.05, aes(x = Count, y = Description)) +
+  geom_col(fill = "#1465AC") + 
+  ggtitle("KEGG down Young-adult vs Old") +
+  xlab("Count") + 
+  ylab("GO Description")+
+  theme_classic() 
+
+```
+
+## Middle-aged vs Old
+
+### Up regulated terms
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+###### Up regulation enrichment ######
+dge.mid_old.up.bp_0.05 <- enrichGO(unique(no.version(rownames(mid_old.dge.up_0.05))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "BP", 
+                          universe = unique(no.version(mid_old.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.mid_old.up.cc_0.05 <- enrichGO(unique(no.version(rownames(mid_old.dge.up_0.05))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "CC", 
+                          universe = unique(no.version(mid_old.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.mid_old.up.mf_0.05 <- enrichGO(unique(no.version(rownames(mid_old.dge.up_0.05))), 
+                          OrgDb = org.Mm.eg.db, 
+                          keyType = "ENSEMBL", 
+                          ont = "MF", 
+                          universe = unique(no.version(mid_old.dge.total$Ensembl)),  #check row.names to use in universe
+                          pAdjustMethod = "BH", 
+                          pvalueCutoff = 0.05,
+                          readable = TRUE)
+
+dge.mid_old.up.kegg_0.05 <- enrichKEGG(mid_old.dge.up.genename_0.05$entrezgene_id, 
+                              organism = "mmu", 
+                              pvalueCutoff = 0.05, 
+                              minGSSize = 5)
+
+dge.mid_old.up.bp.df_0.05 <- data.frame(dge.mid_old.up.bp_0.05)
+dge.mid_old.up.bp.df_0.05$Description <- factor(dge.mid_old.up.bp.df_0.05$Description, levels = dge.mid_old.up.bp.df_0.05$Description[order(-dge.mid_old.up.bp.df_0.05$p.adjust)])
+
+dge.mid_old.up.cc.df_0.05 <- data.frame(dge.mid_old.up.cc_0.05)
+dge.mid_old.up.cc.df_0.05$Description <- factor(dge.mid_old.up.cc.df_0.05$Description, levels = dge.mid_old.up.cc.df_0.05$Description[order(-dge.mid_old.up.cc.df_0.05$p.adjust)])
+
+dge.mid_old.up.mf.df_0.05 <- data.frame(dge.mid_old.up.mf_0.05)
+dge.mid_old.up.mf.df_0.05$Description <- factor(dge.mid_old.up.mf.df_0.05$Description, levels = dge.mid_old.up.mf.df_0.05$Description[order(-dge.mid_old.up.mf.df_0.05$p.adjust)])
+
+# dge.mid_old.up.kegg.df_0.05 <- data.frame(dge.mid_old.up.kegg_0.05)
+# dge.mid_old.up.kegg.df_0.05$Description <- factor(dge.mid_old.up.kegg.df_0.05$Description, levels = dge.mid_old.up.kegg.df_0.05$Description[order(-dge.mid_old.up.kegg.df_0.05$p.adjust)])
+
+```
+
+#### Biological Process
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+### Representation base on gene count ordered by p adjusted
+
+kbl(dge.mid_old.up.bp.df_0.05%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated BP terms in middle-aged vs old mice.", general_title = "Table 35: ", footnote_as_chunk = T) 
+
+ggplot(dge.mid_old.up.bp.df_0.05[1:15,], aes(x = Count, y = Description)) +
+  geom_col(fill = "#AB2C26") +  
+  ggtitle("BP up Middle-aged vs Old") +
+  xlab("Count") + 
+  ylab("GO Description") +
+  theme_classic() 
+
+```
+
+#### Molecular Function
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+kbl(dge.mid_old.up.mf.df_0.05%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated MF terms in middle-aged vs old mice.", general_title = "Table 36: ", footnote_as_chunk = T) 
+
+ggplot(dge.mid_old.up.mf.df_0.05, aes(x = Count, y = Description)) +
+  geom_col(fill = "#AB2C26") +  
+  ggtitle("MF up Middle-aged vs Old") +
+  xlab("Count") + 
+  ylab("GO Description") +
+  theme_classic() 
+
+```
+
+#### Cellular Component
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+
+kbl(dge.mid_old.up.cc.df_0.05%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Up regulated CC terms in middle-aged vs old mice.", general_title = "Table 37: ", footnote_as_chunk = T) 
+
+ggplot(dge.mid_old.up.cc.df_0.05, aes(x = Count, y = Description)) +
+  geom_col(fill = "#AB2C26") +  
+  ggtitle("CC up Middle-aged vs Old") +
+  xlab("Count") + 
+  ylab("GO Description") +
+  theme_classic()
+
+```
+
+### Down regulated terms
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+###### Down regulation enrichment ######
+dge.mid_old.down.bp_0.05 <- enrichGO(unique(no.version(rownames(mid_old.dge.down_0.05))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "BP", 
+                            universe = unique(no.version(mid_old.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+dge.mid_old.down.mf_0.05 <- enrichGO(unique(no.version(rownames(mid_old.dge.down_0.05))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "MF", 
+                            universe = unique(no.version(mid_old.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+dge.mid_old.down.cc_0.05 <- enrichGO(unique(no.version(rownames(mid_old.dge.down_0.05))), 
+                            OrgDb = org.Mm.eg.db, 
+                            keyType = "ENSEMBL", 
+                            ont = "CC", 
+                            universe = unique(no.version(mid_old.dge.total$Ensembl)),  #check row.names to use in universe
+                            pAdjustMethod = "BH", 
+                            pvalueCutoff = 0.05,
+                            readable = TRUE)
+
+
+dge.mid_old.down.kegg_0.05 <- enrichKEGG(mid_old.dge.down.genename_0.05$entrezgene_id, 
+                                organism = "mmu", 
+                                pvalueCutoff = 0.05, 
+                                minGSSize = 5)
+
+dge.mid_old.down.bp.df_0.05 <- data.frame(dge.mid_old.down.bp_0.05)
+dge.mid_old.down.bp.df_0.05$Description <- factor(dge.mid_old.down.bp.df_0.05$Description, levels = dge.mid_old.down.bp.df_0.05$Description[order(-dge.mid_old.down.bp.df_0.05$p.adjust)])
+
+dge.mid_old.down.mf.df_0.05 <- data.frame(dge.mid_old.down.mf_0.05)
+dge.mid_old.down.mf.df_0.05$Description <- factor(dge.mid_old.down.mf.df_0.05$Description, levels = dge.mid_old.down.mf.df_0.05$Description[order(-dge.mid_old.down.mf.df_0.05$p.adjust)])
+
+dge.mid_old.down.cc.df_0.05 <- data.frame(dge.mid_old.down.cc_0.05)
+dge.mid_old.down.cc.df_0.05$Description <- factor(dge.mid_old.down.cc.df_0.05$Description, levels = dge.mid_old.down.cc.df_0.05$Description[order(-dge.mid_old.down.cc.df_0.05$p.adjust)])
+
+dge.mid_old.down.kegg.df_0.05 <- data.frame(dge.mid_old.down.kegg_0.05)
+dge.mid_old.down.kegg.df_0.05$Description <- factor(dge.mid_old.down.kegg.df_0.05$Description, levels = dge.mid_old.down.kegg.df_0.05$Description[order(-dge.mid_old.down.kegg.df_0.05$p.adjust)])
+
+```
+
+#### Biological Process
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+### Representation base on gene count ordered by p adjusted
+
+kbl(dge.mid_old.down.bp.df_0.05%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated BP terms in middle-aged vs old mice.", general_title = "Table 38: ", footnote_as_chunk = T) %>%
+  scroll_box(width = "100%", height = "200px")
+
+ggplot(dge.mid_old.down.bp.df_0.05[1:15,], aes(x = Count, y = Description)) +
+        geom_col(fill = "#1465AC") + 
+        ggtitle("BP down Middle-aged vs Old") +
+        xlab("Count") + 
+        ylab("GO Description")+
+        theme_classic() + 
+  theme(axis.text.y = element_text(size = 7))
+```
+
+#### Molecular Function
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+kbl(dge.mid_old.down.mf.df_0.05%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated MF terms in middle-aged vs old mice.", general_title = "Table 39: ", footnote_as_chunk = T) %>%
+  scroll_box(width = "100%", height = "200px")
+
+ggplot(dge.mid_old.down.mf.df_0.05[1:15,], aes(x = Count, y = Description)) +
+  geom_col(fill = "#1465AC") + 
+  ggtitle("MF down Middle-aged vs Old") +
+  xlab("Count") + 
+  ylab("GO Description")+
+  theme_classic() 
+```
+
+#### Cellular Component
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+kbl(dge.mid_old.down.cc.df_0.05%>%
+      select(ID, Description, Count, pvalue, p.adjust, GeneRatio, geneID)) %>%
+  kable_styling(bootstrap_options = c("striped", "hover", "condensed")) %>%
+  footnote(general = "Down regulated CC terms in middle-aged vs old mice.", general_title = "Table 40: ", footnote_as_chunk = T) 
+
+ggplot(dge.mid_old.down.cc.df_0.05, aes(x = Count, y = Description)) +
+  geom_col(fill = "#1465AC") + 
+  ggtitle("CC down Middle-aged vs Old") +
+  xlab("Count") + 
+  ylab("GO Description")+
+  theme_classic() 
+
+```
